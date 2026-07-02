@@ -102,3 +102,15 @@ Hardware-verified on a Pico 2: boots to BASIC, video is stable, floppy
 - Emulator code: MIT (see [LICENSE](LICENSE)).
 - `lib/pico_hdmi/` — HSTX DVI driver, public domain (Unlicense).
 - ABC80 ROMs — Luxor, **not distributed** (bring your own).
+
+## Gallery
+
+The whole thing on a breadboard — the ABC80 target Pico, the keyboard-adapter
+Pico, and the DVI sock:
+
+![Breadboard wiring](images/wiring-breadboard.jpg)
+
+…and running: a real USB keyboard driving the ABC80, listing a disk directory on
+the monitor — no host computer in sight:
+
+![ABC80 running from a USB keyboard](images/abc80-running.jpg)
