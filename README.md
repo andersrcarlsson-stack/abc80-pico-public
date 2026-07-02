@@ -27,6 +27,39 @@ its BASIC prompt.
   a host terminal through a USB-serial adapter, or from a **second Pico running the
   bundled keyboard adapter** (see below) so a real USB keyboard plugs straight in.
 
+## Wiring
+
+### Video — DVI/HDMI (GP12–19, fixed HSTX pins)
+Use a **Pico DVI Sock / RP2350 DVI breakout** made for GP12–19 — it wires the
+differential pairs and ground for you. The firmware drives the pins as:
+
+| Pico GPIO | TMDS signal | | Pico GPIO | TMDS signal |
+|-----------|-------------|-|-----------|-------------|
+| GP12 | D0 +  | | GP16 | D2 + |
+| GP13 | D0 −  | | GP17 | D2 − |
+| GP14 | CLK + | | GP18 | D1 + |
+| GP15 | CLK − | | GP19 | D1 − |
+
+- **GND is required** — connect Pico GND to the sock's ground (a sock does this via
+  adjacent pads; on a breadboard jumper a GND pin near the GP12–19 cluster).
+- **+5 V** to the sock is optional but recommended (powers the monitor's hot-plug
+  detect).
+
+### Keyboard — UART0 (GP0/GP1, 115200 8N1)
+Two options, same UART:
+
+- **Host terminal (USB-serial adapter):** adapter TX → target **GP1 (RX)**,
+  adapter RX → target **GP0 (TX)**, **GND ↔ GND**. Then `screen /dev/ttyUSB0 115200`.
+- **Bundled keyboard adapter (second Pico):** adapter **GP4 (UART1 TX) → target GP1
+  (UART0 RX)**, **GND ↔ GND**. Plug a USB keyboard into the adapter. Full wiring +
+  power in [`keyboard-adapter/README.md`](keyboard-adapter/README.md).
+
+### Power
+Power the target Pico by USB, or feed **+5 V to VSYS/VBUS** with common ground. For
+the fully laptop-free build (target + keyboard-adapter Pico both powered from one
+bench supply), feed +5 V through a **Schottky diode** to each board's VBUS and tie
+all grounds — details in the keyboard-adapter README.
+
 ## Keyboard adapter (optional second Pico)
 [`keyboard-adapter/`](keyboard-adapter/) is a small standalone firmware for a
 **second Pico 2 / Pico 2 W**: it acts as a **USB host**, reads a real USB keyboard,
