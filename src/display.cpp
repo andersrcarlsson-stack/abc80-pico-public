@@ -280,10 +280,18 @@ void __scratch_y("") display_scanline_callback(uint32_t v_scanline, uint32_t act
     // only during the "on" half of the phase (off half shows the cell's normal content
     // -> the cursor blinks).  Drawn last so it sits on top; never touches the
     // framebuffer, so it adds no DMA contention.
+    //
+    // AUTHENTIC GATING: on a real ABC80 the cursor exists only while the ROM's
+    // keyboard key-wait loop runs (READY prompt / INPUT / editor) -- that loop
+    // SETs blink-attribute bit 7 on the cursor cell (ROM 0x02FE) and RESets it
+    // once a key arrives (0x0329).  During RUN the loop never executes, so no cell
+    // carries the cursor bit and the cursor vanishes -- exactly the behaviour we
+    // want.  blinkCell[cr][cc] mirrors that VRAM bit 7, so gating the overlay on it
+    // reproduces the hardware: cursor shown only when the ROM is awaiting input.
     uint16_t rc = cursorRC;
     uint8_t  cr = (uint8_t)(rc >> 8);
     uint8_t  cc = (uint8_t)(rc & 0xFF);
-    if (cr < ROWS && cc < COLS && !blinkOff) {
+    if (cr < ROWS && cc < COLS && !blinkOff && blinkCell[cr][cc]) {
         uint32_t top = (uint32_t)cr * CELL_H;
         if (active_line >= top && active_line < top + CELL_H)
             overlay_cell(line_buffer, cc, true); // force cursor cell on

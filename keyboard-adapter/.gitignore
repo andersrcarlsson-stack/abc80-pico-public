@@ -3,3 +3,6 @@ build/
 *.elf
 *.bin
 *.dis
+
+# ...but DO track the prebuilt debug-probe firmware (uf2 #1) so it's never lost.
+!prebuilt/debugprobe_on_pico2.uf2

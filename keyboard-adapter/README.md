@@ -8,6 +8,7 @@ UART0 RX. The target (`abc80-pico`) needs **zero changes** — its
 
 The spare time-shares two firmware images, swapped by BOOTSEL:
 - **uf2 #1** = `debugprobe_on_pico2.uf2` — SWD debug probe (flash/debug the target).
+  Kept in [`prebuilt/`](prebuilt/) (upstream Raspberry Pi debugprobe v2.3.1, BSD-3).
 - **uf2 #2** = *this* — keyboard adapter (day-to-day input, laptop absent).
 
 ## Wiring (reuses the existing debug-probe wiring)
