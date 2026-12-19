@@ -50,7 +50,8 @@ nobody asks for a status report.
 | Case | [`docs/case-3d-print.md`](docs/case-3d-print.md) — print-ready STL, about $50 in resin |
 
 More: [floppy user guide](docs/floppy.md) · [sound](docs/sound.md) · [V24](docs/v24.md) ·
-[lessons learned on the RP2350](docs/lessons-rp2350.md).
+[lessons learned on the RP2350](docs/lessons-rp2350.md) ·
+[could it have the ABC-bus?](docs/abc-bus.md).
 
 ## Firmware
 
@@ -74,7 +75,7 @@ ZA3506–ZA3509 are the four ROM chips on the ABC80 board. **9913** is the ROM v
 others (10042, 11273), but 9913 is the one this project is built and tested with.
 
 1. **Find the files.** Read them out of your own ABC80, or look around on
-   [abc80.net](https://www.abc80.net/), the Swedish ABC80 archive, which is a good source of
+   [abc80.net](https://www.abc80.net/archive/), the Swedish ABC80 archive, which is a good source of
    information about the ROMs.
 2. **Make a folder** called `roms` in the top folder of this project and put the five files in
    it, named exactly as in the table. Git ignores this folder.
