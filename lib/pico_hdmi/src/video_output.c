@@ -95,6 +95,9 @@
 uint16_t frame_width = 0;
 uint16_t frame_height = 0;
 volatile uint32_t video_frame_count = 0;
+// Every scanline (31.5 kHz). A cheap real-time base for Core 0 (abc80-pico: the PIO
+// port A strobe for V24 software is paced from it).
+volatile uint32_t video_line_count = 0;
 
 // DVI mode: when true, disables all HDMI Data Islands (pure DVI output, no audio)
 // Some monitors have trouble syncing with HDMI Data Islands
@@ -210,6 +213,9 @@ static void dump_static_command_lists(void)
 static void __scratch_x("") hstx_resync(void)
 {
     // 1. Abort DMA chains
+    // RP2350-E5: clear EN on both chained channels first, else the abort can re-trigger the chain
+    hw_clear_bits(&dma_hw->ch[DMACH_PING].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+    hw_clear_bits(&dma_hw->ch[DMACH_PONG].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
     dma_channel_abort(DMACH_PING);
     dma_channel_abort(DMACH_PONG);
 
@@ -240,6 +246,8 @@ static void __scratch_x("") hstx_resync(void)
 
     // 7. Re-enable HSTX then start DMA
     hstx_ctrl_hw->csr |= HSTX_CTRL_CSR_EN_BITS;
+    hw_set_bits(&dma_hw->ch[DMACH_PING].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+    hw_set_bits(&dma_hw->ch[DMACH_PONG].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
     dma_channel_start(DMACH_PING);
 }
 
@@ -253,6 +261,9 @@ static void __scratch_x("") hstx_resync(void)
 // untouched by csr, so they persist.
 void video_output_resync(void)
 {
+    // RP2350-E5: clear EN on both chained channels first, else the abort can re-trigger the chain
+    hw_clear_bits(&dma_hw->ch[DMACH_PING].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+    hw_clear_bits(&dma_hw->ch[DMACH_PONG].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
     dma_channel_abort(DMACH_PING);
     dma_channel_abort(DMACH_PONG);
 
@@ -272,6 +283,8 @@ void video_output_resync(void)
     ch_pong->transfer_count = count_of(vblank_line_vsync_off);
 
     hstx_ctrl_hw->csr = hstx_csr_config;            // FULL reconfigure + EN (exact boot value)
+    hw_set_bits(&dma_hw->ch[DMACH_PING].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+    hw_set_bits(&dma_hw->ch[DMACH_PONG].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
     dma_channel_start(DMACH_PING);
 }
 
@@ -282,6 +295,9 @@ void video_output_resync(void)
 // Pair with video_output_resync() to restart from the start of frame after the write.
 void video_output_pause(void)
 {
+    // RP2350-E5: clear EN on both chained channels first, else the abort can re-trigger the chain
+    hw_clear_bits(&dma_hw->ch[DMACH_PING].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+    hw_clear_bits(&dma_hw->ch[DMACH_PONG].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
     dma_channel_abort(DMACH_PING);
     dma_channel_abort(DMACH_PONG);
     hstx_ctrl_hw->csr &= ~HSTX_CTRL_CSR_EN_BITS;
@@ -591,8 +607,10 @@ static void __scratch_x("") dma_irq_handler()
     } else {
         video_output_handle_blanking(ch, v_scanline, state.send_acr, dma_pong);
     }
-    if (!vactive_cmdlist_posted)
+    if (!vactive_cmdlist_posted) {
         v_scanline = (v_scanline + 1) % MODE_V_TOTAL_LINES;
+        video_line_count++;
+    }
 }
 
 // ============================================================================

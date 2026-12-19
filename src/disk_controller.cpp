@@ -24,9 +24,9 @@
 //
 // The DOS selects drive type "mo" (sel 0x2D): 40 trk * 1 side * 16 sec = 640
 // sectors of 256 B = 160 KB. BASIC's DRn: maps to controller UNIT n (k[1] & 7).
-// Each unit is a Drive in the table below: DR0: is a writable in-RAM image (M3
-// will persist it to flash); a read-only drive (e.g. DR1: games) points straight
-// at a flash (.rodata) image -- zero RAM cost -- and write-protects on SAVE. The
+// Each unit is a Drive in the table below. Every image lives in flash, none in RAM:
+// DR0:/DR2:/DR3: are writable flash regions (see "Flash-backed writable drives");
+// DR1: points at a read-only .rodata image and write-protects on SAVE. The
 // ABCDOS ROM builds the filesystem (directory, allocation) on the raw sectors.
 //
 // Protocol: OUT 1 selects the device. A command is 4 bytes written to port 0
@@ -48,13 +48,14 @@ constexpr unsigned SECPERCLUST = 1;
 
 constexpr unsigned NDRIVES = 8;          // controller units 0..7 (k[1] & 7)
 
-uint8_t image0[MO_SECTORS * SEC_BYTES];  // DR0: writable system disk, in RAM
+constexpr uint32_t DISK_BYTES = MO_SECTORS * SEC_BYTES; // 160 KB
 
-// Per-unit backing. `read` is where sector reads come from (RAM or flash);
-// `write` is where writes go (RAM) -- nullptr means read-only / write-protected.
+// Per-unit backing. Every drive is read straight from flash (XIP) -- there are NO RAM
+// disk images (DR0: had one until 2026-11-12; moving it freed 160 KB).
 struct Drive {
     const uint8_t* read  = nullptr;      // nullptr = no media ("not ready")
-    uint8_t*       write = nullptr;      // nullptr = read-only
+    uint32_t       flash_img = 0;        // != 0: WRITABLE -- a write does a 4 KB read-modify-
+                                         // write at this flash offset. 0 = read-only (DR1:).
 };
 Drive drives[NDRIVES];                   // filled by disk_init_image()
 
@@ -89,32 +90,42 @@ inline unsigned phys_sector(unsigned s) {
     return (s & ~IL_MASK) | ((s * IL_FAC) & IL_MASK);
 }
 
-// --- M3: flash persistence (manual Core-1 park) ------------------------------
-// DR0:'s 160 KB RAM image is backed by a region of the Pico's 4 MB flash so SAVEs
-// survive power-off. Layout at the 2 MB mark (firmware is ~400 KB, well clear):
-// [4 KB metadata][160 KB image]. On boot we load from flash if its metadata match
-// the current embedded ("factory") disk; otherwise load the embedded disk and
-// re-init flash on the first write. Each DR0: sector write flushes its 4 KB flash
-// region.
+// --- Flash-backed writable drives (manual Core-1 park) ------------------------
+// DR0:, DR2:, DR3: each own a [4 KB metadata][160 KB image] region of the 4 MB flash,
+// at the 2 MB mark in 256 KB strides (firmware is ~600 KB, well clear). Reads come
+// straight from XIP; a sector write copies its 4 KB flash sector into `fscratch`,
+// patches the 256 B and erases+programs it. SAVEs therefore survive power-off.
+//   DR0: metadata = [DISK_MAGIC][size][checksum of the embedded factory disk]: seeded as
+//        a COPY of the factory disk, and re-seeded if the factory disk changes. Same
+//        layout as the old RAM-backed M3 region, so existing DR0: contents carry over.
+//        (tools/backup-disk.sh depends on this layout.)
+//   DR2:/DR3: [FLASH_DRIVE_MAGIC][size][-]: seeded EMPTY, never re-seeded automatically.
 //
 // flash_safe_execute is UNUSABLE here: its multicore lockout enables the SIO FIFO
 // IRQ on Core 1, which kills the HSTX/DVI pipeline. Instead we PARK Core 1 by hand:
 // Core 0 raises g_flash_req and waits until Core 1 (in its video background task,
 // disk_flash_core1_park) acknowledges by spinning in a RAM-resident loop; only then
-// does Core 0 disable its own IRQs and run the RAM-resident flash erase/program.
-// Throughout, Core 1's DVI scanline IRQ keeps running from RAM (now flash-free, see
-// display_scanline_callback), so video stays locked -- the write is glitch-free.
+// does Core 0 disable its own IRQs and run the flash erase/program.
 constexpr uint32_t FLASH_DISK_OFFSET = 2u * 1024 * 1024;              // 2 MB into flash
-constexpr uint32_t FLASH_META_OFFSET = FLASH_DISK_OFFSET;            // 4 KB metadata sector
-constexpr uint32_t FLASH_IMG_OFFSET  = FLASH_DISK_OFFSET + FLASH_SECTOR_SIZE;
-constexpr uint32_t DISK_MAGIC        = 0x38434243u;                  // metadata tag; bump to
-                                       // invalidate a stale/corrupt persisted region (forces re-init)
+constexpr uint32_t DISK_MAGIC        = 0x38434243u; // DR0: tag; bump to force a re-seed from the factory disk
+constexpr uint32_t FLASH_DRIVE_MAGIC = 0x43444243u; // DR2:/DR3: tag; bump to re-seed them empty
+                                     // (history: 0x46.. factory copy, 0x45.. bad empty dir, 0x44.. system label)
 constexpr unsigned SEC_PER_FSECTOR   = FLASH_SECTOR_SIZE / SEC_BYTES; // 16 sectors / 4 KB
 
+struct FlashDrive { unsigned unit; uint32_t meta_off; uint32_t magic; bool factory; };
+constexpr FlashDrive FLASH_DRIVES[] = {
+    { 0, FLASH_DISK_OFFSET + 0u * 0x40000u, DISK_MAGIC,        true  }, // DR0: system disk
+    { 2, FLASH_DISK_OFFSET + 1u * 0x40000u, FLASH_DRIVE_MAGIC, false }, // DR2: empty
+    { 3, FLASH_DISK_OFFSET + 2u * 0x40000u, FLASH_DRIVE_MAGIC, false }, // DR3: empty
+};
+constexpr unsigned N_FLASH_DRIVES = sizeof FLASH_DRIVES / sizeof FLASH_DRIVES[0];
+uint8_t  fscratch[FLASH_SECTOR_SIZE];               // RMW buffer (Core 0 only)
+bool     fdrive_needs_init[N_FLASH_DRIVES] = {};
+
 uint32_t g_emb_sum        = 0;     // FNV-1a checksum of the embedded factory image
-bool     flash_needs_init = false; // flash has no valid copy of THIS factory disk yet
-bool     persist_enabled  = false; // gate: only persist writes AFTER the ROM boot phase
-                                   // (the DOS writes DR0: during boot -- must not flash then)
+bool     persist_enabled  = false; // gate: writes before the end of the ROM boot phase are
+                                   // DROPPED (no park mid-boot). Verified harmless in the host
+                                   // harness: the only boot write is DR0:'s free map, unchanged.
 
 volatile bool g_flash_req    = false; // Core 0 -> Core 1: park (off flash) now
 volatile bool g_flash_parked = false; // Core 1 -> Core 0: parked in RAM, flash is yours
@@ -123,27 +134,78 @@ uint32_t embedded_checksum() {
     uint32_t s = 2166136261u;
 #ifdef HAVE_DISK_IMAGE
     const uint8_t* p = embedded_disk_image.data();
-    for (unsigned i = 0; i < sizeof image0; i++) s = (s ^ p[i]) * 16777619u;
+    for (unsigned i = 0; i < DISK_BYTES; i++) s = (s ^ p[i]) * 16777619u;
 #endif
     return s;
 }
 
-// These run on Core 0 with its IRQs off AND Core 1 parked, while the bootrom flash
-// routines disable XIP -- so they MUST be RAM-resident and touch only RAM globals.
-void __not_in_flash_func(do_flash_init)(uint32_t emb_sum) {
-    flash_range_erase(FLASH_META_OFFSET, FLASH_SECTOR_SIZE + (uint32_t)sizeof image0);
-    flash_range_program(FLASH_IMG_OFFSET, image0, (uint32_t)sizeof image0);
-    uint8_t page[FLASH_PAGE_SIZE];
-    for (unsigned i = 0; i < FLASH_PAGE_SIZE; i++) page[i] = 0xFF;
-    const uint32_t hdr[3] = { DISK_MAGIC, (uint32_t)sizeof image0, emb_sum };
-    const uint8_t* h = (const uint8_t*)hdr;
-    for (unsigned i = 0; i < sizeof hdr; i++) page[i] = h[i];
-    flash_range_program(FLASH_META_OFFSET, page, FLASH_PAGE_SIZE);
+// Write the 4 KB fscratch buffer to flash offset `off` (4 KB aligned).
+void __not_in_flash_func(do_flash_scratch)(uint32_t off) {
+    flash_range_erase(off, FLASH_SECTOR_SIZE);
+    flash_range_program(off, fscratch, FLASH_SECTOR_SIZE);
 }
 
-void __not_in_flash_func(do_flash_flush)(uint32_t byte_off) { // 4 KB-aligned within image
-    flash_range_erase(FLASH_IMG_OFFSET + byte_off, FLASH_SECTOR_SIZE);
-    flash_range_program(FLASH_IMG_OFFSET + byte_off, image0 + byte_off, FLASH_SECTOR_SIZE);
+// Contents of logical sector `ls` of an EMPTY ABCDOS "mo" disk, read off the factory
+// disk006 layout (2026-11-12, by diffing a SAVE on DR2:):
+//   0-5    label + reserved   -> kept from the factory disk
+//   6      free-space map     -> bit per sector, MSB first, 1 = used. Empty = sectors
+//                                0-23 used; bytes 0x50-0xEE 0xFF (past the 640 sectors);
+//                                0xEF-0xF6 = entry count of directory sectors 16-23
+//                                (1 = just the leading null entry)
+//   7      (unused copy)      -> the factory disk already holds exactly the empty map here
+//   8-23   directory          -> 16-byte entries: [addr hi][addr lo | protect bits][0 0]
+//                                [8+3 name][FF]. The DOS uses 16-23 (8-15 is a stale
+//                                copy). Empty = a zero leading entry, then FREE SLOTS
+//                                MUST BE 0xFF -- all-zero slots give "FILE SPACE FULL"
+//                                (found with a host harness, 2026-11-12)
+//   24-    file data          -> zero
+void empty_sector(unsigned ls, const uint8_t* factory_logical_src, uint8_t* out) {
+    memset(out, 0, SEC_BYTES);
+    if (ls < 6) {
+        memcpy(out, factory_logical_src, SEC_BYTES);
+        if (ls == 0) {                       // volume label: CR-terminated text at 0x87
+            memset(out + 0x87, 0xFF, 0xA8 - 0x87);           // (factory: "SYSTEMSKIVA ...")
+            out[0x87] = 0x0D;                // -> empty label
+        }
+        return;
+    }
+    if (ls == 6 || ls == 7) {
+        out[0] = out[1] = out[2] = 0xFF;                    // sectors 0-23 in use
+        memset(out + 0x50, 0xFF, 0xEF - 0x50);
+        memset(out + 0xEF, 0x01, 8);
+    } else if (ls >= 8 && ls < 24) {
+        memset(out + 16, 0xFF, SEC_BYTES - 16);             // leading null entry + free slots
+    }
+}
+
+// Seed a drive region: a copy of the embedded factory disk (DR0:) or an EMPTY formatted
+// disk (DR2:/DR3:), then its metadata. Boot-time only (before Core 1 starts); streams
+// through fscratch, since the factory image is itself in flash and XIP is off while
+// programming. One 4 KB flash sector = one 16-sector track, built in PHYSICAL order.
+void seed_flash_drive(const FlashDrive& f, uint32_t emb_sum) {
+#ifdef HAVE_DISK_IMAGE
+    const uint8_t* src = embedded_disk_image.data();
+    for (uint32_t o = 0; o < DISK_BYTES; o += FLASH_SECTOR_SIZE) {
+        if (f.factory) {
+            memcpy(fscratch, src + o, FLASH_SECTOR_SIZE);
+        } else {
+            unsigned track0 = o / SEC_BYTES;                 // first logical sector of track
+            for (unsigned ls = track0; ls < track0 + SEC_PER_FSECTOR; ls++) {
+                unsigned ps = phys_sector(ls);
+                empty_sector(ls, src + ps * SEC_BYTES, fscratch + (ps - track0) * SEC_BYTES);
+            }
+        }
+        uint32_t save = save_and_disable_interrupts();
+        do_flash_scratch(f.meta_off + FLASH_SECTOR_SIZE + o);
+        restore_interrupts(save);
+    }
+    memset(fscratch, 0xFF, FLASH_SECTOR_SIZE);
+    const uint32_t hdr[3] = { f.magic, DISK_BYTES, emb_sum };
+    memcpy(fscratch, hdr, sizeof hdr);
+    uint32_t save = save_and_disable_interrupts();
+    do_flash_scratch(f.meta_off); // metadata LAST: a power cut mid-seed re-seeds next boot
+    restore_interrupts(save);
+#endif
 }
 
 // Core 0: park Core 1, disable local IRQs, run a RAM-resident flash op, release.
@@ -157,15 +219,6 @@ void run_parked(void (*fn)(uint32_t), uint32_t arg) {
     __sync_synchronize();
     g_flash_req = false;
     while (g_flash_parked) __asm volatile("" ::: "memory");  // wait: Core 1 resumed
-}
-
-// Persist a just-written DR0: physical sector by flushing its 4 KB flash region.
-// Gated to post-boot (the DOS writes DR0: during its boot scan -- persisting then
-// would run a flash op mid-boot and hang). The whole-image populate is done once at
-// boot by disk_flash_boot_init(), so here we only ever flush a single 4 KB region.
-void disk_persist(unsigned phys_sec) {
-    if (!persist_enabled) return;
-    run_parked(do_flash_flush, (phys_sec / SEC_PER_FSECTOR) * FLASH_SECTOR_SIZE);
 }
 
 void do_next_command() {
@@ -186,10 +239,19 @@ void do_next_command() {
     }
     if (k[0] & 0x08) { // WRITE SECTOR <- buf
         unsigned sec = cur_sector();
-        if (present(unit) && drives[unit].write && sec < MO_SECTORS) {
+        if (present(unit) && drives[unit].flash_img && sec < MO_SECTORS) {
+            // Copy the 4 KB flash sector holding psec into scratch (XIP still up here),
+            // patch the 256 B, then erase+program it with Core 1 parked. Before the boot
+            // phase ends the write is dropped (no park during the ROM's boot scan).
             unsigned psec = phys_sector(sec);
-            memcpy(drives[unit].write + psec * SEC_BYTES, b, SEC_BYTES);
-            if (drives[unit].write == image0) disk_persist(psec); // M3: back DR0: with flash
+            // Skip an unchanged rewrite (no flash write -> no screen blink). The DOS does
+            // this a lot, e.g. the directory on the first LOAD after a SAVE.
+            if (persist_enabled && memcmp(drives[unit].read + psec * SEC_BYTES, b, SEC_BYTES) != 0) {
+                uint32_t fsec = (psec / SEC_PER_FSECTOR) * FLASH_SECTOR_SIZE;
+                memcpy(fscratch, drives[unit].read + fsec, FLASH_SECTOR_SIZE);
+                memcpy(fscratch + (psec % SEC_PER_FSECTOR) * SEC_BYTES, b, SEC_BYTES);
+                run_parked(do_flash_scratch, drives[unit].flash_img + fsec);
+            }
         } else { status = 0x80; aux_status = 0x40; wprot_err = true; } // read-only -> write protect
         k[0] &= ~0x08;
     }
@@ -202,41 +264,33 @@ void reset_state() {
 
 } // namespace
 
-// Mount the disks at boot. DR0: is copied into RAM (writable; SAVE modifies the
-// RAM copy, lost on reset until M3 backs it with flash). DR1:, if its header is
-// present, is mounted read-only directly from flash (.rodata) -- no RAM copy.
-// A unit with no header stays absent and reports "not ready".
+// Mount the disks at boot. Writable drives (DR0:, DR2:, DR3:) are read straight from
+// their flash regions; one whose metadata don't match is seeded by disk_flash_boot_init
+// (before Core 1 starts). DR1:, if its header is present, is mounted read-only from the
+// firmware's own .rodata. A unit with no image stays absent and reports "not ready".
 void disk_init_image() {
 #ifdef HAVE_DISK_IMAGE
     g_emb_sum = embedded_checksum();
-    // Boot from the flash-persisted image only if its metadata match THIS embedded
-    // (factory) disk; otherwise (first boot, or the embedded disk was swapped) load
-    // the factory image and mark flash for re-init (done in disk_flash_boot_init,
-    // before Core 1 starts).
-    const uint32_t* meta = (const uint32_t*)(XIP_BASE + FLASH_META_OFFSET);
-    if (meta[0] == DISK_MAGIC && meta[1] == (uint32_t)sizeof image0 && meta[2] == g_emb_sum) {
-        memcpy(image0, (const uint8_t*)(XIP_BASE + FLASH_IMG_OFFSET), sizeof image0);
-    } else {
-        memcpy(image0, embedded_disk_image.data(), sizeof image0);
-        flash_needs_init = true;
+    for (unsigned i = 0; i < N_FLASH_DRIVES; i++) {
+        const FlashDrive& f = FLASH_DRIVES[i];
+        const uint32_t* m = (const uint32_t*)(XIP_BASE + f.meta_off);
+        bool ok = m[0] == f.magic && m[1] == DISK_BYTES && (!f.factory || m[2] == g_emb_sum);
+        fdrive_needs_init[i] = !ok;
+        uint32_t img = f.meta_off + FLASH_SECTOR_SIZE;
+        drives[f.unit] = { (const uint8_t*)(XIP_BASE + img), img };
     }
-    drives[0] = { image0, image0 };                     // DR0: writable system disk
 #endif
 #ifdef HAVE_DISK_DR1
-    drives[1] = { embedded_disk_dr1.data(), nullptr };  // DR1: read-only (e.g. games)
+    drives[1] = { embedded_disk_dr1.data(), 0 };        // DR1: read-only (e.g. games)
 #endif
 }
 
-// Call ONCE from main() BEFORE multicore_launch_core1 (no video running yet). If flash
-// has no valid copy of the current factory disk, write the whole RAM image to flash now
-// -- directly on Core 0, no park needed since Core 1/DVI hasn't started. Cold boot or
-// disk-swap only (~1-2 s, one time); afterwards boot loads straight from flash.
+// Call ONCE from main() BEFORE multicore_launch_core1 (no video running yet). Seeds any
+// drive region whose metadata were invalid -- directly on Core 0, no park needed since
+// Core 1/DVI hasn't started. First boot / factory-disk swap only (a few seconds, once).
 void disk_flash_boot_init() {
-    if (!flash_needs_init) return;
-    uint32_t save = save_and_disable_interrupts();
-    do_flash_init(g_emb_sum);
-    restore_interrupts(save);
-    flash_needs_init = false;
+    for (unsigned i = 0; i < N_FLASH_DRIVES; i++)
+        if (fdrive_needs_init[i]) { seed_flash_drive(FLASH_DRIVES[i], g_emb_sum); fdrive_needs_init[i] = false; }
 }
 
 // Call from main() AFTER the ROM boot phase. Until then, DR0: writes (incl. the DOS's
@@ -254,16 +308,21 @@ void disk_enable_persist() { persist_enabled = true; }
 // conditions. Core 1 then spins in this RAM-resident loop (no flash, no DMA, no IRQ)
 // until Core 0 finishes, and restarts the pipeline from the start of frame
 // (video_output_resync). The screen briefly blanks and re-locks: a short blip per SAVE.
+void (*disk_park_hook_pause)()  = nullptr;   // e.g. audio DMA stop/start around the park
+void (*disk_park_hook_resume)() = nullptr;
+
 void __not_in_flash_func(disk_flash_core1_park)() {
     if (!g_flash_req) return;
     uint32_t save = save_and_disable_interrupts(); // IRQs off (XIP still up here)
     video_output_pause();                          // abort DMA + disable HSTX -> quiet bus
+    if (disk_park_hook_pause) disk_park_hook_pause();   // other DMA too (audio)
     g_flash_parked = true;                         // -> Core 0 may now disable XIP and write
     __sync_synchronize();
     while (g_flash_req) __asm volatile("" ::: "memory"); // RAM spin; bus is quiet
     __sync_synchronize();
     g_flash_parked = false;
     video_output_resync();                         // restart DMA + HSTX (XIP restored by now)
+    if (disk_park_hook_resume) disk_park_hook_resume();
     restore_interrupts(save);
 }
 

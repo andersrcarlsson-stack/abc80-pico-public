@@ -100,6 +100,7 @@ extern uint16_t frame_height;
 // ============================================================================
 
 extern volatile uint32_t video_frame_count;
+extern volatile uint32_t video_line_count;   // +1 per scanline (31.5 kHz)
 
 // ============================================================================
 // Public Interface

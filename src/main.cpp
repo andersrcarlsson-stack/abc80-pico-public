@@ -2,13 +2,14 @@
 #include "pico/multicore.h"
 #include "hardware/clocks.h"
 #include "hardware/gpio.h"
-#include "hardware/uart.h"
 #include "hardware/irq.h"
 
 #include "memory.h"
 #include "z80.h"
 #include "display.h"
 #include "disk_controller.h"
+#include "audio_out.h"
+#include "keyboard_matrix.h"
 
 #include "pico_hdmi/hstx_data_island_queue.h"
 #include "pico_hdmi/video_output.h"
@@ -23,16 +24,25 @@ static void core1_background_task() {
     static uint32_t last_frame = 0;
     static bool     led_state  = false;
 
-    // M3: if Core 0 is writing the floppy image to flash, park here (in RAM, IRQs on)
-    // until it's done. Returns instantly otherwise. Checked every loop iteration (not
-    // just per-frame) so Core 0's wait for the park ack is bounded to microseconds. The
-    // per-line DVI IRQ keeps running (video glitch-free) -- only the flash-resident
-    // vsync keyboard poll is suspended for the duration, inside the park.
+    // M3: if Core 0 is writing the floppy image to flash, park here until it's done
+    // (RAM spin, IRQs OFF, video and audio DMA stopped = a quiet bus; the picture
+    // restarts after). Returns instantly otherwise. Checked every loop iteration (not
+    // just per-frame) so Core 0's wait for the park ack is bounded to microseconds.
     disk_flash_core1_park();
+
+    // Phase 5: sound output -- Core 1 refills the audio DMA blocks from this loop.
+    static bool audio_started = false;
+    if (!audio_started) { audio_started = true; audio_out_init(&bus); }
 
     uint32_t frame = video_frame_count;
     if (frame != last_frame) {
         last_frame = frame;
+
+        // Once per frame, right after vsync (blanking): touching DMA/peripheral
+        // registers during active video is what upsets the HSTX feed (see the
+        // keyboard note below). Blocks are ~46 ms, frames ~17 ms -- plenty.
+        keyboard_matrix_scan(bus);   // FW1: the PCB key matrix (~0.4 ms, SIO only)
+        audio_out_poll();
 
         if ((frame % 30) == 0) {
             led_state = !led_state;
@@ -43,64 +53,36 @@ static void core1_background_task() {
     }
 }
 
-// Keyboard input, drained from the UART0 RX FIFO once per frame at the START of
-// vertical blanking (this runs on Core 1, from the pico_hdmi vsync callback).
-// Reading the UART *during active video* -- whether by polling the Z80 loop or
-// via a Core-0 RX interrupt -- collides on the peripheral bus with the DMA
-// feeding pixels to the HSTX FIFO and triggers a FIFO-underflow storm.  During
-// vblank the DMA only feeds blank lines (which drain slowly and can't underflow),
-// so the read is harmless here.  Bounded to a few bytes/frame (60 fps * 8 =
-// 480 B/s, far more than human typing).  Producer Core 1 / consumer Core 0 (the
-// Z80) matches the key queue's SPSC design.
-// Map a 2-byte UTF-8 Latin-1-supplement char (lead 0xC2 or 0xC3, plus 2nd byte
-// b) to the ABC80 Swedish national-variant code; 0 = unsupported (dropped).
-// The host terminal sends e.g. 'ö' as 0xC3 0xB6 and '¤' as 0xC2 0xA4, but the
-// ABC80 expects 0x7C and 0x24 respectively.
-static uint8_t utf8_to_abc80(uint8_t lead, uint8_t b) {
-    if (lead == 0xC3) {
-        switch (b) {
-            case 0xA4: return 0x7B; // ä
-            case 0xB6: return 0x7C; // ö
-            case 0xA5: return 0x7D; // å
-            case 0xBC: return 0x7E; // ü
-            case 0xA9: return 0x60; // é
-            case 0x84: return 0x5B; // Ä
-            case 0x96: return 0x5C; // Ö
-            case 0x85: return 0x5D; // Å
-            case 0x9C: return 0x5E; // Ü
-            case 0x89: return 0x40; // É
-        }
-    } else if (lead == 0xC2) {
-        switch (b) {
-            case 0xA4: return 0x24; // ¤  (ABC80 has ¤ where US-ASCII has $)
-        }
-    }
-    return 0;
+// V24 (RS-232) on the PCB: Z80 PIO port B bits 0-4 are plain pins to the RS-232 module.
+// Bit 0 RxD <- GP1, bit 1 CTS <- GP2, bit 2 DCD <- GP4; bit 3 TxD -> GP0, bit 4 RTS -> GP3.
+// The module's line drivers/receivers invert exactly like the original 75188/75189, so
+// the logic levels at the PIO match a real ABC80. V24 software bit-bangs these pins (the
+// ABC80 ROM has no V24 driver). SIO access only: single-cycle, no APB traffic.
+static constexpr uint32_t V24_TXD = 0, V24_RXD = 1, V24_CTS = 2, V24_RTS = 3, V24_DCD = 4;
+static uint8_t __not_in_flash_func(v24_in)() {
+    const uint32_t g = sio_hw->gpio_in;
+    return (uint8_t)(((g >> V24_RXD) & 1) | (((g >> V24_CTS) & 1) << 1) | (((g >> V24_DCD) & 1) << 2));
 }
-
-static void keyboard_vblank_poll() {
-    static uint8_t utf8_lead = 0; // pending 0xC2/0xC3 lead byte across reads, else 0
-    for (int i = 0; i < 8 && uart_is_readable(uart0); i++) {
-        uint8_t c = (uint8_t)uart_getc(uart0);
-        if (utf8_lead) {                          // 2nd byte of a 2-byte UTF-8 char
-            uint8_t abc = utf8_to_abc80(utf8_lead, c);
-            utf8_lead = 0;
-            if (abc) bus.enqueueKey(abc);
-        } else if (c == 0xC2 || c == 0xC3) {      // 1st byte: wait for the 2nd
-            utf8_lead = c;
-        } else {                                  // plain 7-bit ASCII / control
-            // Terminal Backspace (DEL 0x7F) -> ABC80 backspace (BS 0x08).  Tab
-            // (0x09) passes straight through and is the ABC80 forward-arrow.
-            if (c == 0x7F) c = 0x08;
-            bus.enqueueKey(c);
-        }
-    }
+static void __not_in_flash_func(v24_out)(uint8_t pb) {
+    const uint32_t m = (1u << V24_TXD) | (1u << V24_RTS);
+    const uint32_t v = (((pb >> 3) & 1u) << V24_TXD) | (((pb >> 4) & 1u) << V24_RTS);
+    sio_hw->gpio_togl = (sio_hw->gpio_out ^ v) & m;
+}
+static void v24_init() {
+    for (uint32_t p : {V24_TXD, V24_RXD, V24_CTS, V24_RTS, V24_DCD}) gpio_init(p);
+    gpio_put(V24_TXD, 1);                    // idle line (mark) until a program drives it
+    gpio_put(V24_RTS, 0);
+    gpio_set_dir(V24_TXD, GPIO_OUT);
+    gpio_set_dir(V24_RTS, GPIO_OUT);
+    bus.v24In  = v24_in;
+    bus.v24Out = v24_out;
 }
 
 int main() {
+    audio_out_quiet_pins();          // FW3: amp pins low at once (no boot static)
     set_sys_clock_khz(126000, true); // required for HSTX DVI DDR mode (252 Mbps)
 
-    stdio_init_all(); // routes stdio to UART0 (GP0/GP1); also inits uart0
+    v24_init();      // GP0-GP4 = the V24 port (no UART console any more)
 
     gpio_init(PICO_DEFAULT_LED_PIN);
     gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
@@ -117,12 +99,16 @@ int main() {
     video_output_set_4bpp(true);     // packed-mono 4 bpp framebuffer (must precede core1 launch)
     video_output_set_scanline_callback(display_scanline_callback);
     video_output_set_background_task(core1_background_task);
-    video_output_set_vsync_callback(keyboard_vblank_poll); // drain keyboard in vblank
 
-    // M3: populate the flash persistence region BEFORE Core 1/video starts (so this
-    // one-time ~1-2 s whole-image write needs no park and can't glitch). No-op once
-    // flash already holds this factory disk -- i.e. every boot after the first.
+    // Seed any floppy flash region that isn't set up yet, BEFORE Core 1/video starts
+    // (so these one-time whole-image writes need no park and can't glitch). No-op on
+    // every boot after the first.
     disk_flash_boot_init();
+
+    keyboard_matrix_init();                    // FW1: matrix pins (before Core 1)
+
+    disk_park_hook_pause  = audio_out_pause;   // stop audio DMA during flash writes
+    disk_park_hook_resume = audio_out_resume;
 
     multicore_launch_core1(video_output_core1_run);
 
@@ -138,15 +124,12 @@ int main() {
             if (pc == prevPC) { if (++same > 20000) break; }
             else { same = 0; prevPC = pc; }
         }
-        // HEAP is left 0 by ROM init; set it to BOFA so the canal allocator
-        // doesn't land in ROM and trigger a fatal restart.
-        uint16_t bofa = bus.read(0xFE1C) | (uint16_t(bus.read(0xFE1D)) << 8);
-        bus.write(0xFE20, bofa & 0xFF);
-        bus.write(0xFE21, bofa >> 8);
+        // (Removed 2026-12-18: a boot-time HEAP = BOFA override. The ROM sets HEAP itself,
+        // to end of program + 1; the override pointed it one byte too low.)
     }
 
-    // M3: the ROM's boot scan has now written DR0: (those writes stayed in RAM). From
-    // here on, a SAVE also flushes to flash -- enable persistence past the boot phase.
+    // The ROM's boot scan is over (its one DR0: write -- the free map, unchanged -- was
+    // dropped). From here on, disk writes go to flash.
     disk_enable_persist();
 
     // Core 0: tight Z80 loop
@@ -164,30 +147,49 @@ int main() {
     //    counters at 0xFDEF-0xFDF2.  The emulator never asserted it, so the clock
     //    sat frozen at 0.  We fire it on 5 of every 6 frames so a ~60 Hz frame
     //    rate yields ~50 Hz, keeping the clock roughly real-time for ~free.
+    //  * PIO port A strobe (V24): on a real ABC80 the port A strobe ASTB toggles every
+    //    video line (15 600 lines/s), so with port A in mode 1 and interrupts on (what
+    //    SOFTSIO and similar V24 drivers do) the CPU gets 7 800 interrupts/s -- their
+    //    serial bit clock. We pace them off our own video line counter (31 500 lines/s):
+    //    one interrupt every 31500/7800 = 4.0385 lines, kept in 16.16 fixed point.
+    //    While port A is in that mode the 60 Hz keyboard interrupt is not raised (on the
+    //    real machine port A then interrupts only on its strobe).
+    constexpr uint32_t ASTB_STEP = (uint32_t)((31500ull << 16) / 7800);   // lines per tick, 16.16
     uint32_t lastIntFrame = video_frame_count;
     uint32_t nmiFrameDiv  = 0;
+    uint32_t lastLine     = video_line_count;
+    uint32_t astbAcc      = 0;
     while (true) {
-        uint16_t pc = cpu.getPC();
         cpu.step();
+
+        const uint32_t line = video_line_count;
+        if (line != lastLine) {
+            const uint32_t dl = line - lastLine;
+            lastLine = line;
+            if (bus.pioAStrobeInts()) {
+                astbAcc += dl << 16;
+                if (astbAcc >= ASTB_STEP) {
+                    astbAcc -= ASTB_STEP;
+                    if (astbAcc >= ASTB_STEP) astbAcc = 0;   // fell behind (e.g. a flash park): don't burst
+                    cpu.raiseInt(bus.pioAVector());
+                }
+            } else {
+                astbAcc = 0;
+            }
+        }
 
         uint32_t frame = video_frame_count;
         if (frame != lastIntFrame) {
             lastIntFrame = frame;
             bus.keyboardTick();  // pace the key press/release pulse with the tick
-            cpu.raiseInt(0x34);  // PIO keyboard vector (maskable INT)
+            if (bus.pioAKeyInts())
+                cpu.raiseInt(bus.pioAVector());  // PIO keyboard interrupt (vector 0x34 from the ROM)
             if (++nmiFrameDiv >= 6) nmiFrameDiv = 0; // drop 1 in 6: ~60 Hz -> ~50 Hz
             else cpu.raiseNMI();                     // 50 Hz mains tick -> RTC
         }
 
-        // ROM canal-name workaround: after POP IX at 0x2093, the inline canal's
-        // name field (IX+0B..0D) may contain stale bytes that cause the format
-        // table scan to miss the screen output entry.  Force spaces so the
-        // wildcard match in the lookup succeeds.
-        if (pc == 0x2093) {
-            uint16_t ix = cpu.getIX();
-            bus.write(ix + 0x0B, 0x20);
-            bus.write(ix + 0x0C, 0x20);
-            bus.write(ix + 0x0D, 0x20);
-        }
+        // (Removed 2026-12-18: a "canal name" patch at PC 0x2093 that wrote spaces into a
+        // new canal descriptor. The ROM allocates it from the HEAP (0x336B), which zero-fills
+        // it; the "stale bytes" only appeared while HEAP was broken -- see memory.cpp.)
     }
 }

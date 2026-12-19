@@ -1,0 +1,23 @@
+; I2S transmitter for the MAX98357A (FW3). Same program as the Raspberry Pi
+; pico-extras audio_i2s: 16-bit stereo frames, MSB first, standard I2S timing.
+; Side-set pins: bit 0 = BCLK (GP5), bit 1 = LRCLK (GP6). Data out = GP7.
+; Two PIO cycles per bit, 32 bits per frame -> PIO clock = 64 x sample rate.
+; Each 32-bit FIFO word is one frame: left in the high half, right in the low half.
+
+.program audio_i2s
+.side_set 2
+
+                    ;        /--- LRCLK
+                    ;        |/-- BCLK
+bitloop1:           ;        ||
+    out pins, 1       side 0b10
+    jmp x-- bitloop1  side 0b11
+    out pins, 1       side 0b00
+    set x, 14         side 0b01
+
+bitloop0:
+    out pins, 1       side 0b00
+    jmp x-- bitloop0  side 0b01
+    out pins, 1       side 0b10
+public entry_point:
+    set x, 14         side 0b11

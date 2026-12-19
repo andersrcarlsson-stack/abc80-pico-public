@@ -23,3 +23,8 @@ void    disk_flash_core1_park();
 // M3 flash persistence, both called from main():
 void    disk_flash_boot_init(); //  - BEFORE multicore_launch_core1: one-time flash populate
 void    disk_enable_persist();  //  - AFTER the ROM boot phase: allow SAVE -> flash
+
+// Optional hooks run inside the Core-1 flash park (IRQs off, RAM-resident callees only):
+// stop any other DMA for the quiet-bus window, restart it afterwards.
+extern void (*disk_park_hook_pause)();
+extern void (*disk_park_hook_resume)();

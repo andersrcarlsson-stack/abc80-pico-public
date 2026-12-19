@@ -1979,6 +1979,31 @@ uint8_t Z80Cpu::executeInstruction(uint8_t opcode) {
                     cycles = 12;
                     break;
 
+                // Block I/O: INI/IND/INIR/INDR and OUTI/OUTD/OTIR/OTDR (missing until
+                // 2026-12-18; V24 drivers such as SOFTSIO program the PIO with OTIR).
+                // Port = C. B counts down; the repeat forms run to B = 0 in one go, like
+                // LDIR here. Flags: N set, Z = (B == 0), carry kept (simplified).
+                case 0xA2: case 0xAA: case 0xB2: case 0xBA: {          // INI IND INIR INDR
+                    const int d = (op & 0x08) ? -1 : 1;
+                    do {
+                        bus->write(getHL(), bus->ioRead(C));
+                        setHL(getHL() + d); B--;
+                    } while ((op & 0x10) && B != 0);
+                    F = (F & FLAG_C) | FLAG_N | (B == 0 ? FLAG_Z : 0);
+                    cycles = 16; break;
+                }
+                case 0xA3: case 0xAB: case 0xB3: case 0xBB: {          // OUTI OUTD OTIR OTDR
+                    const int d = (op & 0x08) ? -1 : 1;
+                    do {
+                        const uint8_t v = bus->read(getHL());
+                        B--;
+                        bus->ioWrite(C, v);
+                        setHL(getHL() + d);
+                    } while ((op & 0x10) && B != 0);
+                    F = (F & FLAG_C) | FLAG_N | (B == 0 ? FLAG_Z : 0);
+                    cycles = 16; break;
+                }
+
                 default:
                     // Unsupported ED sub-opcode — report the sub-opcode
                     defaultCaseHits++;

@@ -8,7 +8,7 @@ An HSTX-native HDMI output library for the RP2350 (Raspberry Pi Pico 2).
 > line emitted as **one contiguous DMA transfer** (header+pixels) for storm resistance; an in-IRQ
 > **storm detector** + `hstx_resync()`; and `video_output_pause()` / `video_output_resync()` so the
 > floppy SAVE can stop the video DMA during a flash write and restart cleanly. We run **DVI mode** (no
-> audio). See `src/video_output.c` and the project's CLAUDE.md / ARCHITECTURE.md.
+> audio). See `src/video_output.c`.
 
 PicoHDMI leverages the RP2350's dedicated **HSTX (High-Speed Transmit)** peripheral with hardware TMDS encoding. No bit-banging, no overclocking required: just near-zero CPU overhead for video output.
 

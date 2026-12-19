@@ -3,6 +3,12 @@
 #include "embedded_dos_rom.h"
 #include "disk_controller.h"
 #include <cstring>
+#if __has_include("pico.h")
+#include "pico.h"                       // __not_in_flash_func
+#endif
+#ifndef __not_in_flash_func
+#define __not_in_flash_func(f) f        // host builds
+#endif
 
 MemoryBus::MemoryBus() {
     // ROM area and unmapped expansion space default to 0xFF
@@ -24,12 +30,11 @@ MemoryBus::MemoryBus() {
     // Initialize I/O state
     vramDirty = false; lastVramWriteAddr = 0; lastVramWriteVal = 0;
     writtenFEBB = false; lastFEBBwriteAddr = 0; lastFEBBwriteVal = 0;
-    keyboardRow  = 0;
-    keyboardData = 0x80;
-    tapeControl  = 0;
+    tapeControl  = 0x08;  // port B out: TxD (bit 3) at mark = idle line
     tapeData     = 0xFF;
+    soundControl = 0;     // POC clears the latch: bit 0 = 0 = silent
+    soundWrites  = 0;
     printerOutput.clear();
-    port38ReadCount = 0;
     keyQueueHead = keyQueueTail = 0;
     keyPressTicks = 0;
     keyGapTicks   = 0;
@@ -58,11 +63,10 @@ void MemoryBus::write(uint16_t addr, uint8_t value) {
         lastFEBBwriteAddr = addr;
         lastFEBBwriteVal = value;
     }
-    // HEAP [0xFE20:0xFE21]: the ROM init (0x0A9B) and error handler both write HL=0
-    // here, leaving HEAP=0 which causes canal allocation to land in ROM (address 0x0000).
-    // If a zero is written, substitute the corresponding BOFA byte so HEAP stays valid.
-    if (addr == 0xFE20 && value == 0) value = mem[0xFE1C]; // BOFA low byte
-    if (addr == 0xFE21 && value == 0) value = mem[0xFE1D]; // BOFA high byte
+    // (Removed 2026-12-18: an old workaround that replaced a 0 written to either byte of
+    // HEAP [0xFE20/21] with the matching BOFA byte. The ROM never writes HEAP = 0 -- at
+    // 0x0A9B it sets HEAP = end of program + 1 -- so the patch only corrupted legal
+    // values like 0x8600 whenever BOFA was moved (e.g. by SOFTSIO reserving memory).)
     mem[addr] = value;
     if (addr >= VRAM_START && addr <= VRAM_END) {
         vramDirty = true;
@@ -80,7 +84,6 @@ uint8_t MemoryBus::ioRead(uint8_t port) {
     if ((port & 0x38) == 0x38) {
         switch (port & 0x03) {
             case 0: { // Port A Data — keyboard matrix columns
-                port38ReadCount++;
                 // Report the current physical key state: the head key is "pressed"
                 // only during its PRESS pulse (keyPressTicks>0, paced by
                 // keyboardTick); otherwise the port reads idle.  This makes a
@@ -101,8 +104,8 @@ uint8_t MemoryBus::ioRead(uint8_t port) {
             }
             case 1: // Port A Control — always ready
                 return 0xFF;
-            case 2: // Port B Data — tape / V24
-                return tapeData;
+            case 2: // Port B Data — bits 0-2 V24 in (RxD, CTS, DCD), bit 7 tape in
+                return v24In ? (uint8_t)((tapeData & 0xF8) | (v24In() & 0x07)) : tapeData;
             case 3: // Port B Control
                 return 0xFF;
         }
@@ -131,21 +134,25 @@ void MemoryBus::ioWrite(uint8_t port, uint8_t value) {
     // PIO: same partial address decode as ioRead
     if ((port & 0x38) == 0x38) {
         switch (port & 0x03) {
-            case 0: // Port A Data — keyboard row select
-                keyboardRow = value;
+            case 0: // Port A Data — keyboard row select (the matrix is scanned in hardware: ignore)
                 return;
-            case 1: // Port A Control — PIO mode word; acknowledge but ignore for now
+            case 1: // Port A Control
+                pioControl(0, value);
                 return;
-            case 2: // Port B Data — tape / V24 / sound
+            case 2: // Port B Data — bits 3-4 V24 out (TxD, RTS), 5-6 tape
                 tapeControl = value;
+                if (v24Out) v24Out(value);
                 return;
             case 3: // Port B Control
+                pioControl(1, value);
                 return;
         }
     }
 
     switch (port) {
-        case 0x06: // Video control register — acknowledge, ignore
+        case 0x06: // Sound: 74LS273 latch -> SN76477 (docs/sound-sn76477.md)
+            soundControl = value;
+            soundWrites  = soundWrites + 1;
             break;
         case 0x10:
             tapeControl = value;
@@ -161,6 +168,22 @@ void MemoryBus::ioWrite(uint8_t port, uint8_t value) {
     }
 }
 
+// Z80 PIO control word decoding (Zilog PIO manual): after a mode-3 word the next byte
+// is the I/O direction mask; after an interrupt control word with bit 4 set, the next
+// byte is the interrupt mask. Otherwise: bit 0 = 0 -> interrupt vector; low nibble 0xF
+// -> mode word (mode in bits 7-6); 0x7 -> interrupt control (bit 7 = enable); 0x3 ->
+// interrupt enable flip-flop only (bit 7).
+void MemoryBus::pioControl(int port, uint8_t v) {
+    PioPort& p = pio[port];
+    p.programmed = true;
+    if (p.expect == 1) { p.expect = 0; return; }                 // I/O mask (not modelled)
+    if (p.expect == 2) { p.expect = 0; return; }                 // interrupt mask (not modelled)
+    if ((v & 0x01) == 0)      p.vector = v;
+    else if ((v & 0x0F) == 0x0F) { p.mode = v >> 6; if (p.mode == 3) p.expect = 1; }
+    else if ((v & 0x0F) == 0x07) { p.intEnable = v & 0x80; if (v & 0x10) p.expect = 2; }
+    else if ((v & 0x0F) == 0x03)   p.intEnable = v & 0x80;
+}
+
 bool MemoryBus::loadRomFile(uint16_t baseAddr, const std::string &filename) {
     (void)baseAddr;
     (void)filename;
@@ -174,15 +197,8 @@ bool MemoryBus::loadRomFiles(const std::vector<std::string> &paths) {
     return true;  // Stub - ROM already loaded in constructor
 }
 
-void MemoryBus::setKeyboardRow(uint8_t row) {
-    keyboardRow = row;
-}
-
-void MemoryBus::setKeyboardData(uint8_t data) {
-    keyboardData = data;
-}
-
-void MemoryBus::enqueueKey(uint8_t ascii) {
+// RAM-resident: called from the video IRQ (keyboard_vblank_poll) -- see main.cpp.
+void __not_in_flash_func(MemoryBus::enqueueKey)(uint8_t ascii) {
     int next = (keyQueueHead + 1) % KEY_QUEUE_SIZE;
     if (next != keyQueueTail) {
         keyQueue[keyQueueHead] = ascii;
