@@ -20,7 +20,8 @@ public:
 
     // USB / external I/O state
     void enqueueKey(uint8_t ascii);   // queue one ASCII keypress for injection
-    void keyboardTick();              // advance key press/release pulse (call ~per interrupt tick)
+    bool keyboardTick();              // once per video frame; true = raise one keyboard interrupt
+    void setKeyHeld(bool h) { keyHeld = h; }   // Core 1: is the last queued key still down?
     void setTapeControl(uint8_t value);
     void setTapeData(uint8_t data);
     const std::string &getPrinterOutput() const;
@@ -100,20 +101,18 @@ private:
     volatile uint32_t soundWrites;
     std::string printerOutput;
 
-    // Keyboard injection queue (ring buffer).
-    // Now that the ABC80 keyboard interrupt fires (~60 Hz), each queued key is
-    // presented to port A as a brief PRESS pulse (a few interrupt ticks) followed
-    // by a RELEASE gap, paced by keyboardTick() — NOT held for thousands of port
-    // reads.  A long hold would span many interrupt ticks and trip the ABC80's
-    // hardware auto-repeat (debounce counter 0xFDF7=0x46), giving double/repeat
-    // keys.  Short pulse => exactly one keypress per queued key.
+    // Keyboard: the matrix scan (Core 1) queues key codes; keyboardTick() (Core 0) puts them
+    // on port A one at a time, as latch + strobe + one interrupt, like the real keyboard.
     static constexpr int     KEY_QUEUE_SIZE  = 64;
-    static constexpr uint32_t KEY_PRESS_TICKS = 1; // interrupt ticks a key reads as "pressed"
-    static constexpr uint32_t KEY_GAP_TICKS   = 1; // released ticks before the next key
+    static constexpr uint32_t KEY_PRESS_TICKS = 1; // shortest strobe, in frames
+    static constexpr uint32_t KEY_GAP_TICKS   = 1; // strobe low before the next key
     uint8_t  keyQueue[KEY_QUEUE_SIZE];
     int      keyQueueHead, keyQueueTail;
-    uint32_t keyPressTicks; // >0 while current key is "pressed"
-    uint32_t keyGapTicks;   // >0 during release gap after a key
+    uint32_t keyPressTicks;
+    uint32_t keyGapTicks;
+    uint8_t  keyLatch  = 0;             // port A bits 0-6: the last key, kept after release
+    bool     keyStrobe = false;         // port A bit 7
+    volatile bool keyHeld = false;      // Core 1: the last queued key is still down
 };
 
 #endif // MEMORY_H

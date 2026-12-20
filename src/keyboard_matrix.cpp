@@ -134,11 +134,12 @@ void __not_in_flash_func(keyboard_matrix_scan)(MemoryBus& bus) {
     };
 
     if (nfresh) {                                    // send them all; repeat the last if held
+        bus.setKeyHeld(true);                        // before queueing: the strobe stays up (INP(56))
         for (int i = 0; i < nfresh; i++) put(bus, code_of(fresh[i]));
         rep_code = fresh[nfresh - 1]; rep_timer = REPEAT_WAIT;
     } else if (rep_code) {
         const int r = (rep_code - 1) / COLS, c = (rep_code - 1) % COLS;
-        if (!down[r][c] || !any_char_down) rep_code = 0;
+        if (!down[r][c] || !any_char_down) { rep_code = 0; bus.setKeyHeld(false); }
         else if (--rep_timer == 0) { put(bus, code_of(rep_code)); rep_timer = REPEAT_RATE; }
     }
 }

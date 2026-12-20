@@ -479,7 +479,7 @@ uint8_t Z80Cpu::executeInstruction(uint8_t opcode) {
 
             default:
                 // DD/FD prefix ignored for non-IX/IY opcodes — execute base opcode
-                return executeInstruction(nextOpcode);
+                return executeInstruction(nextOpcode) + 4;   // + the prefix byte
         }
     }
 
@@ -1535,56 +1535,36 @@ uint8_t Z80Cpu::executeInstruction(uint8_t opcode) {
         case 0xED: {
             uint8_t op = fetch();
             switch (op) {
+                // Block instructions. The repeat forms (LDIR ...) do ONE byte per step() and set PC back
+                // to the instruction until done, like the real chip: 21 T per byte, interrupts in between.
                 // LDI — F3/F5 from (A + transferred byte)
-                case 0xA0: {
+                case 0xA0: case 0xB0: {   // LDIR: see repeat below
                     uint8_t v = bus->read(getHL());
                     bus->write(getDE(), v);
                     setHL(getHL() + 1); setDE(getDE() + 1); setBC(getBC() - 1);
                     F &= ~(FLAG_N | FLAG_H | 0x28);
                     if (getBC() != 0) F |= FLAG_PV; else F &= ~FLAG_PV;
                     { uint8_t n = A + v; F |= (n & 0x08); F |= ((n & 0x02) << 4); }
-                    cycles = 16; break;
-                }
-
-                // LDIR — like LDI repeated; final F3/F5 from A+last_byte
-                case 0xB0: {
-                    uint8_t lastV = 0;
-                    do {
-                        lastV = bus->read(getHL());
-                        bus->write(getDE(), lastV);
-                        setHL(getHL() + 1); setDE(getDE() + 1); setBC(getBC() - 1);
-                    } while (getBC() != 0);
-                    F &= ~(FLAG_N | FLAG_H | FLAG_PV | 0x28);
-                    { uint8_t n = A + lastV; F |= (n & 0x08) | ((n & 0x02) << 4); }
-                    cycles = 21; break;
+                    cycles = 16;
+                    if ((op & 0x10) && getBC() != 0) { PC -= 2; cycles = 21; }   // repeat
+                    break;
                 }
 
                 // LDD — F3/F5 from (A + transferred byte)
-                case 0xA8: {
+                case 0xA8: case 0xB8: {   // LDDR: see repeat below
                     uint8_t v = bus->read(getHL());
                     bus->write(getDE(), v);
                     setHL(getHL() - 1); setDE(getDE() - 1); setBC(getBC() - 1);
                     F &= ~(FLAG_N | FLAG_H | 0x28);
                     if (getBC() != 0) F |= FLAG_PV; else F &= ~FLAG_PV;
                     { uint8_t n = A + v; F |= (n & 0x08); F |= ((n & 0x02) << 4); }
-                    cycles = 16; break;
-                }
-
-                // LDDR — final F3/F5 from A+last_byte
-                case 0xB8: {
-                    uint8_t lastV = 0;
-                    do {
-                        lastV = bus->read(getHL());
-                        bus->write(getDE(), lastV);
-                        setHL(getHL() - 1); setDE(getDE() - 1); setBC(getBC() - 1);
-                    } while (getBC() != 0);
-                    F &= ~(FLAG_N | FLAG_H | FLAG_PV | 0x28);
-                    { uint8_t n = A + lastV; F |= (n & 0x08) | ((n & 0x02) << 4); }
-                    cycles = 21; break;
+                    cycles = 16;
+                    if ((op & 0x10) && getBC() != 0) { PC -= 2; cycles = 21; }   // repeat
+                    break;
                 }
 
                 // CPI
-                case 0xA1: {
+                case 0xA1: case 0xB1: {   // CPIR: see repeat below
                     uint8_t v = bus->read(getHL());
                     uint8_t result = A - v;
                     uint8_t oldC = F & FLAG_C;
@@ -1599,33 +1579,12 @@ uint8_t Z80Cpu::executeInstruction(uint8_t opcode) {
                     if (getBC() != 0) F |= FLAG_PV;
                     F |= (n & 0x08) | ((n & 0x02) << 4);
                     cycles = 16;
-                    break;
-                }
-
-                // CPIR
-                case 0xB1: {
-                    uint8_t savedC = F & FLAG_C;
-                    while (true) {
-                        uint8_t v = bus->read(getHL());
-                        uint8_t result = A - v;
-                        bool hf = (A & 0x0F) < (v & 0x0F);
-                        setHL(getHL() + 1);
-                        setBC(getBC() - 1);
-                        uint8_t n = result - (hf ? 1 : 0);
-                        F = FLAG_N | savedC;
-                        if (result == 0) F |= FLAG_Z;
-                        if (result & 0x80) F |= FLAG_S;
-                        if (hf) F |= FLAG_H;
-                        if (getBC() != 0) F |= FLAG_PV;
-                        F |= (n & 0x08) | ((n & 0x02) << 4);
-                        if (result == 0 || getBC() == 0) break;
-                    }
-                    cycles = 21;
+                    if ((op & 0x10) && getBC() != 0 && result != 0) { PC -= 2; cycles = 21; }   // repeat
                     break;
                 }
 
                 // CPD
-                case 0xA9: {
+                case 0xA9: case 0xB9: {   // CPDR: see repeat below
                     uint8_t v = bus->read(getHL());
                     uint8_t result = A - v;
                     uint8_t oldC = F & FLAG_C;
@@ -1640,28 +1599,7 @@ uint8_t Z80Cpu::executeInstruction(uint8_t opcode) {
                     if (getBC() != 0) F |= FLAG_PV;
                     F |= (n & 0x08) | ((n & 0x02) << 4);
                     cycles = 16;
-                    break;
-                }
-
-                // CPDR
-                case 0xB9: {
-                    uint8_t savedC = F & FLAG_C;
-                    while (true) {
-                        uint8_t v = bus->read(getHL());
-                        uint8_t result = A - v;
-                        bool hf = (A & 0x0F) < (v & 0x0F);
-                        setHL(getHL() - 1);
-                        setBC(getBC() - 1);
-                        uint8_t n = result - (hf ? 1 : 0);
-                        F = FLAG_N | savedC;
-                        if (result == 0) F |= FLAG_Z;
-                        if (result & 0x80) F |= FLAG_S;
-                        if (hf) F |= FLAG_H;
-                        if (getBC() != 0) F |= FLAG_PV;
-                        F |= (n & 0x08) | ((n & 0x02) << 4);
-                        if (result == 0 || getBC() == 0) break;
-                    }
-                    cycles = 21;
+                    if ((op & 0x10) && getBC() != 0 && result != 0) { PC -= 2; cycles = 21; }   // repeat
                     break;
                 }
 
@@ -1981,27 +1919,24 @@ uint8_t Z80Cpu::executeInstruction(uint8_t opcode) {
 
                 // Block I/O: INI/IND/INIR/INDR and OUTI/OUTD/OTIR/OTDR (missing until
                 // 2026-12-18; V24 drivers such as SOFTSIO program the PIO with OTIR).
-                // Port = C. B counts down; the repeat forms run to B = 0 in one go, like
-                // LDIR here. Flags: N set, Z = (B == 0), carry kept (simplified).
+                // Port = C, B counts down. Flags: N set, Z = (B == 0), carry kept (simplified).
                 case 0xA2: case 0xAA: case 0xB2: case 0xBA: {          // INI IND INIR INDR
-                    const int d = (op & 0x08) ? -1 : 1;
-                    do {
-                        bus->write(getHL(), bus->ioRead(C));
-                        setHL(getHL() + d); B--;
-                    } while ((op & 0x10) && B != 0);
+                    bus->write(getHL(), bus->ioRead(C));
+                    setHL(getHL() + ((op & 0x08) ? -1 : 1)); B--;
                     F = (F & FLAG_C) | FLAG_N | (B == 0 ? FLAG_Z : 0);
-                    cycles = 16; break;
+                    cycles = 16;
+                    if ((op & 0x10) && B != 0) { PC -= 2; cycles = 21; }   // repeat
+                    break;
                 }
                 case 0xA3: case 0xAB: case 0xB3: case 0xBB: {          // OUTI OUTD OTIR OTDR
-                    const int d = (op & 0x08) ? -1 : 1;
-                    do {
-                        const uint8_t v = bus->read(getHL());
-                        B--;
-                        bus->ioWrite(C, v);
-                        setHL(getHL() + d);
-                    } while ((op & 0x10) && B != 0);
+                    const uint8_t v = bus->read(getHL());
+                    B--;
+                    bus->ioWrite(C, v);
+                    setHL(getHL() + ((op & 0x08) ? -1 : 1));
                     F = (F & FLAG_C) | FLAG_N | (B == 0 ? FLAG_Z : 0);
-                    cycles = 16; break;
+                    cycles = 16;
+                    if ((op & 0x10) && B != 0) { PC -= 2; cycles = 21; }   // repeat
+                    break;
                 }
 
                 default:
@@ -2019,7 +1954,7 @@ uint8_t Z80Cpu::executeInstruction(uint8_t opcode) {
                 uint8_t dest = (opcode >> 3) & 0x07;
                 uint8_t src = opcode & 0x07;
                 setRegValue(dest, getRegValue(src));
-                cycles = 4;
+                cycles = (dest == 6 || src == 6) ? 7 : 4;   // 7 with (HL)
             } else {
                 defaultCaseHits++;
                 lastUnsupportedOpcode = opcode;

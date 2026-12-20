@@ -50,7 +50,14 @@ general — these may save you the same.
 
 - The keyboard is **interrupt-driven**: the ROM runs in IM 2 with `I = 0` and the PIO supplies
   vector **0x34** (keyboard ISR at 0x031E). Without that interrupt, Ctrl+C break and the clock are
-  dead. Port 0x38 bit 7 is the "key present" strobe: idle must read 0x00, a key 0x80 | code.
+  dead. Raise it **once per key**, not every frame: the ISR leaves the key at 0xFDF5 until it is used.
+- **Port 0x38** holds the last key code in bits 0–6, also after the key is released. Bit 7 is the
+  strobe, high for as long as the key is held. Games poll this with `INP(56)`; show a key only as a
+  short pulse and they miss most presses. While bit 7 is high the ROM repeats the key itself, timed
+  by a counting loop, so an emulator that runs too fast must hold that back.
+- **Run it at the original speed.** Games and music depend on it. Here Core 0 counts the Z80's clock
+  cycles and waits on its own cycle counter (DWT), which causes no bus traffic and so does not touch
+  the video. Check the cycle counts first: block moves (`LDIR`) take 21 cycles **per byte**.
 - The **50 Hz NMI** drives the real-time clock. Z80 emulators take note: **`RETN` must restore
   IFF1 from IFF2**, or the first NMI disables the maskable interrupt for good.
 - The ABC80 floppy is **not** dumb sectors: the DOS ROM drives an intelligent controller over the

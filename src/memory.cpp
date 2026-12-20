@@ -38,6 +38,8 @@ MemoryBus::MemoryBus() {
     keyQueueHead = keyQueueTail = 0;
     keyPressTicks = 0;
     keyGapTicks   = 0;
+    keyLatch      = 0;
+    keyStrobe     = false;
     
     // Load embedded ROM into 0x0000-0x3FFF
     std::copy(embedded_rom.begin(), embedded_rom.end(), mem.begin() + ROM_START);
@@ -83,25 +85,12 @@ uint8_t MemoryBus::ioRead(uint8_t port) {
     // Register chosen by A0:A1 (0=Port A data, 1=Port A ctrl, 2=Port B data, 3=Port B ctrl)
     if ((port & 0x38) == 0x38) {
         switch (port & 0x03) {
-            case 0: { // Port A Data — keyboard matrix columns
-                // Report the current physical key state: the head key is "pressed"
-                // only during its PRESS pulse (keyPressTicks>0, paced by
-                // keyboardTick); otherwise the port reads idle.  This makes a
-                // queued key a clean press→release event, so the ~60 Hz keyboard
-                // ISR registers it exactly once (no auto-repeat / double).
-                // Bit 7 is the ABC80 "key-present" strobe: the ROM's key-wait
-                // routine (0x02EA, used by GET and line input) waits while bit 7
-                // is clear and accepts a key when it is set. So idle MUST read bit
-                // 7 = 0 (0x00); a pressed key sets bit 7 (0x80|ascii). Returning
-                // 0x80 when idle makes GET think a key is always ready and never
-                // wait (it returns CHR$(0)); line input only survived because the
-                // editor discards keycode 0 in a spin loop.
-                if (keyPressTicks > 0 && keyQueueHead != keyQueueTail) {
-                    __sync_synchronize(); // acquire: see data written by Core 1 before head was updated
-                    return 0x80 | (keyQueue[keyQueueTail] & 0x7F);
-                }
-                return 0x00; // idle: bit7=0 (no key strobe), keycode 0
-            }
+            case 0: // Port A Data -- the keyboard, as on a real ABC80:
+                // bits 0-6 = the code of the last key, which STAYS after release (the ROM
+                // reads it at 0x0316 after the interrupt; games read it much later);
+                // bit 7 = the strobe, 1 for as long as the key is held down. Programs poll
+                // this with INP(56). The ROM's key-wait (0x02EA) sees "no key" as bit 7 = 0.
+                return (uint8_t)((keyStrobe ? 0x80 : 0x00) | keyLatch);
             case 1: // Port A Control — always ready
                 return 0xFF;
             case 2: // Port B Data — bits 0-2 V24 in (RxD, CTS, DCD), bit 7 tape in
@@ -197,7 +186,7 @@ bool MemoryBus::loadRomFiles(const std::vector<std::string> &paths) {
     return true;  // Stub - ROM already loaded in constructor
 }
 
-// RAM-resident: called from the video IRQ (keyboard_vblank_poll) -- see main.cpp.
+// RAM-resident: called from the matrix scan on Core 1.
 void __not_in_flash_func(MemoryBus::enqueueKey)(uint8_t ascii) {
     int next = (keyQueueHead + 1) % KEY_QUEUE_SIZE;
     if (next != keyQueueTail) {
@@ -207,23 +196,45 @@ void __not_in_flash_func(MemoryBus::enqueueKey)(uint8_t ascii) {
     }
 }
 
-// Advance the keyboard press/release pulse one interrupt tick.  Called from the
-// Core-0 loop at the ~60 Hz keyboard-interrupt cadence (consumer side of the
-// SPSC queue, same core as ioRead).  Sequence per queued key: PRESS for
-// KEY_PRESS_TICKS (port reads the key) -> advance queue -> GAP for
-// KEY_GAP_TICKS (port reads idle) -> begin the next key.
-void MemoryBus::keyboardTick() {
-    if (keyPressTicks > 0) {
-        if (--keyPressTicks == 0) {
-            // press finished: consume this key, then enforce a release gap
-            keyQueueTail = (keyQueueTail + 1) % KEY_QUEUE_SIZE;
-            keyGapTicks  = KEY_GAP_TICKS;
+// Advance the keyboard port one video frame (Core 0, ~60 Hz; consumer side of the SPSC
+// queue). Returns true when a key arrives: the caller then raises ONE keyboard interrupt,
+// like the PIO, which interrupts when the strobe goes high and not again while it stays
+// high. (The ISR at 0x031E stores the key at 0xFDF5, where it waits until it is used.)
+//   press:   latch the code, strobe = 1, interrupt
+//   held:    strobe stays 1 while the matrix says the key is down (setKeyHeld)
+//   repeat:  the matrix queues the same code again: another interrupt, strobe unbroken
+//   release: strobe = 0 for at least one frame before the next key
+bool MemoryBus::keyboardTick() {
+    const bool waiting = keyQueueHead != keyQueueTail;
+    __sync_synchronize(); // acquire: see data written by Core 1 before head was updated
+    if (keyStrobe) {
+        if (keyPressTicks > 0) --keyPressTicks;
+        if (keyPressTicks == 0) {
+            const bool repeat = waiting && keyHeld && (keyQueue[keyQueueTail] & 0x7F) == keyLatch;
+            if (repeat) {
+                keyQueueTail  = (keyQueueTail + 1) % KEY_QUEUE_SIZE;
+                keyPressTicks = KEY_PRESS_TICKS;
+                return true;
+            }
+            if (waiting || !keyHeld) {
+                keyStrobe   = false;
+                keyGapTicks = KEY_GAP_TICKS;
+                return false;
+            }
         }
-    } else if (keyGapTicks > 0) {
-        --keyGapTicks;
-    } else if (keyQueueHead != keyQueueTail) {
-        keyPressTicks = KEY_PRESS_TICKS; // start pressing the next queued key
+        // The ROM's key-wait has an auto-repeat of its own, timed by counting loops
+        // (0xFDF7 = 0x46 x 256, right at 3 MHz, several times too fast here). The matrix
+        // scan does the repeating, so keep the ROM's counter from running out.
+        mem[0xFDF7] = 0x46;
+        return false;
     }
+    if (keyGapTicks > 0) { --keyGapTicks; return false; }
+    if (!waiting) return false;
+    keyLatch      = keyQueue[keyQueueTail] & 0x7F;
+    keyQueueTail  = (keyQueueTail + 1) % KEY_QUEUE_SIZE;
+    keyStrobe     = true;
+    keyPressTicks = KEY_PRESS_TICKS;
+    return true;
 }
 
 void MemoryBus::setTapeControl(uint8_t value) {

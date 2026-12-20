@@ -81,8 +81,8 @@ the signals with the computer. Leave the supply pins unconnected on the computer
 
 **Firmware.**
 
-- The emulated Z80 runs faster than the original, so each bus access has to be slowed down to real
-  ABC80 timing, and has to respect RDY.
+- The emulated Z80 runs at the original speed on average, but each bus access also needs the real
+  ABC80 timing for its signals, and has to respect RDY.
 - The virtual floppy already answers as card 45 (2D hex) on an emulated bus. Other card numbers
   could go out to the real one, so the two could live side by side.
 - An interrupt from the bus gives the Z80 the vector FF hex, which the emulator core can already do.

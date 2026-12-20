@@ -8,6 +8,7 @@
 #include "z80.h"
 #include "display.h"
 #include "disk_controller.h"
+#include "hardware/structs/m33.h"
 #include "audio_out.h"
 #include "keyboard_matrix.h"
 
@@ -78,6 +79,8 @@ static void v24_init() {
     bus.v24Out = v24_out;
 }
 
+volatile uint32_t z80_lag_drops = 0;   // debug: times the 3 MHz throttle gave up catching up
+
 int main() {
     audio_out_quiet_pins();          // FW3: amp pins low at once (no boot static)
     set_sys_clock_khz(126000, true); // required for HSTX DVI DDR mode (252 Mbps)
@@ -140,7 +143,7 @@ int main() {
     //
     //  * Maskable INT (keyboard): the PIO combines its port-A/B INT into the Z80
     //    INT, acknowledged in IM2 with vector 0x34 (I=0 -> ISR via 0x0034 ->
-    //    0x031E).  Scans the keyboard + the break key (Ctrl+C).  raiseInt() only
+    //    0x031E).  Raised once per key (press or auto-repeat).  raiseInt() only
     //    latches the line; the CPU accepts it when IFF1 (EI) is set.
     //  * NMI (real-time clock): on the real ABC80 the NMI is the 50 Hz mains tick;
     //    its handler (vector 0x0066 -> 0x0047) decrements the prescaler/clock
@@ -159,8 +162,26 @@ int main() {
     uint32_t nmiFrameDiv  = 0;
     uint32_t lastLine     = video_line_count;
     uint32_t astbAcc      = 0;
+
+    // 3 MHz throttle: after each instruction wait until a real ABC80 (Z80 at 2.9952 MHz =
+    // 11.9808 MHz / 4) would have finished it. Paced by this core's own cycle counter
+    // (DWT CYCCNT, on the core's private bus: no APB/AHB traffic, so no effect on the HSTX
+    // feed). If we fall behind by more than 1 ms (a flash write parks us for ~50 ms), the lost
+    // time is dropped instead of caught up in a burst. The boot phase above runs unthrottled.
+    m33_hw->demcr    |= M33_DEMCR_TRCENA_BITS;
+    m33_hw->dwt_ctrl |= M33_DWT_CTRL_CYCCNTENA_BITS;
+    constexpr uint32_t CYC_PER_T_Q12 = (uint32_t)(((126000000ull << 12) + 2995200 / 2) / 2995200);
+    constexpr int32_t  MAX_LAG       = 126000;          // 1 ms
+    uint32_t due = m33_hw->dwt_cyccnt, dueFrac = 0;
     while (true) {
-        cpu.step();
+        dueFrac += cpu.step() * CYC_PER_T_Q12;
+        due     += dueFrac >> 12;
+        dueFrac &= 0xFFF;
+        int32_t early = (int32_t)(due - m33_hw->dwt_cyccnt);
+        if (early < -MAX_LAG) { due -= early; z80_lag_drops = z80_lag_drops + 1; }
+        // (The spin count is only a safety net: never hang if the counter should stop.)
+        for (int guard = 2000; early > 0 && guard > 0; guard--)
+            early = (int32_t)(due - m33_hw->dwt_cyccnt);
 
         const uint32_t line = video_line_count;
         if (line != lastLine) {
@@ -181,9 +202,9 @@ int main() {
         uint32_t frame = video_frame_count;
         if (frame != lastIntFrame) {
             lastIntFrame = frame;
-            bus.keyboardTick();  // pace the key press/release pulse with the tick
-            if (bus.pioAKeyInts())
-                cpu.raiseInt(bus.pioAVector());  // PIO keyboard interrupt (vector 0x34 from the ROM)
+            // One interrupt per key (press or auto-repeat), like the PIO's strobe edge.
+            if (bus.keyboardTick() && bus.pioAKeyInts())
+                cpu.raiseInt(bus.pioAVector());  // vector 0x34 from the ROM
             if (++nmiFrameDiv >= 6) nmiFrameDiv = 0; // drop 1 in 6: ~60 Hz -> ~50 Hz
             else cpu.raiseNMI();                     // 50 Hz mains tick -> RTC
         }

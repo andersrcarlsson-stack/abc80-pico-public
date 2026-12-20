@@ -35,6 +35,6 @@ frame and applied with a square-law curve so the knob feels even; fully left is 
 - The I²S starts about 3 s after power-on: started earlier, while the video was still starting up,
   the amp produced a burst of static.
 - During a floppy SAVE the sound pauses briefly (the flash write needs a quiet bus).
-- **Not yet:** music programs that make notes with BASIC timing loops. The emulated Z80 runs faster
-  than the real 3 MHz and the model reads port 6 once per 46 ms block, so pitch and tempo are off.
+- **Not yet:** music programs that make notes by switching port 6 quickly in a BASIC loop. The tempo is
+  right, but the model reads port 6 only once per 46 ms block, so fast switching is lost.
 - Bench test without the model: build with `-DAUDIO_TEST_TONE=ON` for a plain 1 kHz tone.

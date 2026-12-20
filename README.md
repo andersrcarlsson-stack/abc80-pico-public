@@ -133,8 +133,8 @@ drive — or use an SWD probe on the board's J4 socket (see the build guide).
 
 ### How it fits together
 
-- **Core 0** runs the Z80 flat out (faster than the real 3 MHz) and raises the ABC80's keyboard
-  interrupt and 50 Hz NMI once per video frame.
+- **Core 0** runs the Z80 at the original 3 MHz (2.9952 MHz, cycle-counted) and raises the ABC80's keyboard
+  interrupt (one per key) and the 50 Hz NMI, both paced by the video frame.
 - **Core 1** feeds the HSTX video from a 4 bpp framebuffer, renders the screen from video RAM,
   scans the keyboard matrix and refills the sound DMA — all paced by the video frame, with the
   time-critical code in RAM.
@@ -144,7 +144,8 @@ drive — or use an SWD probe on the board's J4 socket (see the build guide).
 ## Status
 
 Built and running on the PCB: video, keyboard, sound, volume, floppy (saves survive power-off),
-RESET, V24. Still to come: exact 3 MHz timing for music programs.
+RESET, V24, and the original 3 MHz speed. Still to come: music programs that switch the sound chip
+quickly.
 
 ## The board
 
