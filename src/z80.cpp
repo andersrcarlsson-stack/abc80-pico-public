@@ -28,19 +28,19 @@ void Z80Cpu::reset() {
     intPending = nmiPending = false;
 }
 
-void Z80Cpu::push(uint16_t val) {
+void HOT_FUNC(Z80Cpu::push)(uint16_t val) {
     SP -= 2;
     bus->write(SP, val & 0xFF);
     bus->write(SP + 1, (val >> 8) & 0xFF);
 }
 
-uint16_t Z80Cpu::pop() {
+uint16_t HOT_FUNC(Z80Cpu::pop)() {
     uint16_t val = bus->read(SP) | (static_cast<uint16_t>(bus->read(SP + 1)) << 8);
     SP += 2;
     return val;
 }
 
-uint8_t Z80Cpu::getRegValue(uint8_t code) const {
+uint8_t HOT_FUNC(Z80Cpu::getRegValue)(uint8_t code) const {
     switch (code) {
         case 0: return B;
         case 1: return C;
@@ -54,7 +54,7 @@ uint8_t Z80Cpu::getRegValue(uint8_t code) const {
     }
 }
 
-void Z80Cpu::setRegValue(uint8_t code, uint8_t value) {
+void HOT_FUNC(Z80Cpu::setRegValue)(uint8_t code, uint8_t value) {
     switch (code) {
         case 0: B = value; break;
         case 1: C = value; break;
@@ -68,7 +68,7 @@ void Z80Cpu::setRegValue(uint8_t code, uint8_t value) {
     }
 }
 
-uint8_t Z80Cpu::step() {
+uint8_t HOT_FUNC(Z80Cpu::step)() {
     if (!bus) return 0;
 
     // NMI takes priority; not maskable
@@ -104,7 +104,7 @@ uint8_t Z80Cpu::step() {
     return executeInstruction(opcode);
 }
 
-uint8_t Z80Cpu::executeInstruction(uint8_t opcode) {
+uint8_t HOT_FUNC(Z80Cpu::executeInstruction)(uint8_t opcode) {
     uint8_t cycles = 0;
     uint16_t addr;
     uint8_t val;

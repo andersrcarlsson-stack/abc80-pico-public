@@ -1,6 +1,7 @@
 #include "display.h"
 
 #include "embedded_char_rom.h"
+#include "hot_code.h"
 
 #include "pico.h"
 
@@ -79,11 +80,13 @@ inline void setPixel(int row, int col, bool on) {
 
 // Render a character ROM glyph (code 0x00-0x7F) into cell (cellRow, cellCol)
 // at 2x scale (6x10 source -> 12x20 px).
-void renderGlyph(int cellRow, int cellCol, uint8_t code) {
+uint8_t font[sizeof(embedded_char_rom)];   // RAM copy, filled by display_init
+
+void HOT_FUNC(renderGlyph)(int cellRow, int cellCol, uint8_t code) {
     int baseRow = cellRow * CELL_H;
     int baseCol = cellCol * CELL_W;
     for (int sl = 0; sl < 10; sl++) {
-        uint8_t bits = embedded_char_rom[code * 10 + sl];
+        uint8_t bits = font[code * 10 + sl];
         int py = baseRow + sl * 2;
         for (int p = 0; p < 6; p++) {
             bool on = (bits >> (6 - p)) & 1;
@@ -98,7 +101,7 @@ void renderGlyph(int cellRow, int cellCol, uint8_t code) {
 
 // Render a Teletext G1 block mosaic (6-bit pattern, see ARCHITECTURE.md)
 // into cell (cellRow, cellCol) using 7+6+7 row bands at 2x scale.
-void renderMosaic(int cellRow, int cellCol, uint8_t pattern) {
+void HOT_FUNC(renderMosaic)(int cellRow, int cellCol, uint8_t pattern) {
     int baseRow = cellRow * CELL_H;
     int baseCol = cellCol * CELL_W;
     for (int y = 0; y < CELL_H; y++) {
@@ -116,7 +119,7 @@ void renderMosaic(int cellRow, int cellCol, uint8_t pattern) {
 // steadily (no software blink); the ~1.9 Hz blink is applied separately as an
 // output-only overlay in the scanline callback.  Also records each cell's blink
 // attribute (VRAM bit 7) into blinkCell[row], in sync with the content written.
-void renderRow(const uint8_t *vram, int row) {
+void HOT_FUNC(renderRow)(const uint8_t *vram, int row) {
     bool modeGraphics = false; // each row starts in text mode
 
     for (int col = 0; col < COLS; col++) {
@@ -148,6 +151,7 @@ void renderRow(const uint8_t *vram, int row) {
 } // namespace
 
 void display_init() {
+    for (size_t i = 0; i < sizeof(font); i++) font[i] = embedded_char_rom[i];
     for (int row = 0; row < ROWS; row++) {
         for (int col = 0; col < COLS; col++) {
             blinkCell[row][col] = 0;
@@ -170,7 +174,7 @@ void display_init() {
 // isolation of the DMA line buffers (the hard RP2350 linker path); soak-tested.
 static constexpr int MAX_ROWS_PER_FRAME = ROWS; // render all dirty rows (no cap)
 
-void display_render(MemoryBus &bus) {
+void HOT_FUNC(display_render)(MemoryBus &bus) {
     // Cell content is rendered steadily (no software blink) so an idle screen does
     // ZERO framebuffer writes and can't storm; the ~2.5 Hz blink is applied as an
     // output-only overlay in display_scanline_callback.  display_render only

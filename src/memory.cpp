@@ -1,4 +1,5 @@
 #include "memory.h"
+#include "hot_code.h"
 #include "embedded_rom.h"
 #include "embedded_dos_rom.h"
 #include "disk_controller.h"
@@ -52,11 +53,11 @@ MemoryBus::MemoryBus() {
     disk_init_image();
 }
 
-uint8_t MemoryBus::read(uint16_t addr) {
+uint8_t HOT_FUNC(MemoryBus::read)(uint16_t addr) {
     return mem[addr];
 }
 
-void MemoryBus::write(uint16_t addr, uint8_t value) {
+void HOT_FUNC(MemoryBus::write)(uint16_t addr, uint8_t value) {
     if (addr >= ROM_START && addr <= ROM_END) return;
     if (addr >= DOS_ROM_START && addr <= DOS_ROM_END) return; // ABCDOS option ROM is read-only
     // Watch writes to screen descriptor area [0xFEBB..0xFECC]
@@ -77,7 +78,7 @@ void MemoryBus::write(uint16_t addr, uint8_t value) {
     }
 }
 
-uint8_t MemoryBus::ioRead(uint8_t port) {
+uint8_t HOT_FUNC(MemoryBus::ioRead)(uint8_t port) {
     // ABC-bus disk controller: IN ports 0 (data/aux) and 1 (status).
     if (port <= 0x04) return disk_in(port);
 
@@ -112,7 +113,7 @@ uint8_t MemoryBus::ioRead(uint8_t port) {
     }
 }
 
-void MemoryBus::ioWrite(uint8_t port, uint8_t value) {
+void HOT_FUNC(MemoryBus::ioWrite)(uint8_t port, uint8_t value) {
     // ABC-bus disk controller: OUT 1 = device select; OUT 0/2/4 = command/reset.
     if (port <= 0x04) {
         if (port == 0x01) disk_select(value);
@@ -142,6 +143,11 @@ void MemoryBus::ioWrite(uint8_t port, uint8_t value) {
         case 0x06: // Sound: 74LS273 latch -> SN76477 (docs/sound-sn76477.md)
             soundControl = value;
             soundWrites  = soundWrites + 1;
+            if (sndHead - sndTail < SND_QUEUE_SIZE) {
+                sndQueue[sndHead % SND_QUEUE_SIZE] = (zClock << 8) | value;
+                __sync_synchronize();        // the entry before the index (Core 1 reads both)
+                sndHead = sndHead + 1;
+            } else sndOverflow = true;       // Core 1 then falls back to soundControl
             break;
         case 0x10:
             tapeControl = value;
@@ -162,7 +168,7 @@ void MemoryBus::ioWrite(uint8_t port, uint8_t value) {
 // byte is the interrupt mask. Otherwise: bit 0 = 0 -> interrupt vector; low nibble 0xF
 // -> mode word (mode in bits 7-6); 0x7 -> interrupt control (bit 7 = enable); 0x3 ->
 // interrupt enable flip-flop only (bit 7).
-void MemoryBus::pioControl(int port, uint8_t v) {
+void HOT_FUNC(MemoryBus::pioControl)(int port, uint8_t v) {
     PioPort& p = pio[port];
     p.programmed = true;
     if (p.expect == 1) { p.expect = 0; return; }                 // I/O mask (not modelled)
@@ -204,7 +210,7 @@ void __not_in_flash_func(MemoryBus::enqueueKey)(uint8_t ascii) {
 //   held:    strobe stays 1 while the matrix says the key is down (setKeyHeld)
 //   repeat:  the matrix queues the same code again: another interrupt, strobe unbroken
 //   release: strobe = 0 for at least one frame before the next key
-bool MemoryBus::keyboardTick() {
+bool HOT_FUNC(MemoryBus::keyboardTick)() {
     const bool waiting = keyQueueHead != keyQueueTail;
     __sync_synchronize(); // acquire: see data written by Core 1 before head was updated
     if (keyStrobe) {

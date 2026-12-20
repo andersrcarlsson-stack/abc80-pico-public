@@ -10,6 +10,7 @@
 #include "disk_controller.h"
 #include "hardware/structs/m33.h"
 #include "audio_out.h"
+#include "hot_code.h"
 #include "keyboard_matrix.h"
 
 #include "pico_hdmi/hstx_data_island_queue.h"
@@ -21,7 +22,7 @@ static Z80Cpu    cpu;
 // Core 1 background task: periodic framebuffer re-render from VRAM and an
 // LED heartbeat (~1 Hz). Called repeatedly from video_output_core1_run()'s
 // tight loop.
-static void core1_background_task() {
+static void __no_inline_not_in_flash_func(core1_background_task)() {
     static uint32_t last_frame = 0;
     static bool     led_state  = false;
 
@@ -81,6 +82,89 @@ static void v24_init() {
 
 volatile uint32_t z80_lag_drops = 0;   // debug: times the 3 MHz throttle gave up catching up
 
+static void __no_inline_not_in_flash_func(z80_run)() {
+    // Core 0: tight Z80 loop
+    //
+    // ABC80 has TWO periodic interrupt sources, both paced off the video frame
+    // counter (~60 Hz, updated by Core 1 -- a cheap volatile read, no timer/APB
+    // poll in the hot loop):
+    //
+    //  * Maskable INT (keyboard): the PIO combines its port-A/B INT into the Z80
+    //    INT, acknowledged in IM2 with vector 0x34 (I=0 -> ISR via 0x0034 ->
+    //    0x031E).  Raised once per key (press or auto-repeat).  raiseInt() only
+    //    latches the line; the CPU accepts it when IFF1 (EI) is set.
+    //  * NMI (real-time clock): on the real ABC80 the NMI is the 50 Hz mains tick;
+    //    its handler (vector 0x0066 -> 0x0047) decrements the prescaler/clock
+    //    counters at 0xFDEF-0xFDF2.  The emulator never asserted it, so the clock
+    //    sat frozen at 0.  We fire it on 5 of every 6 frames so a ~60 Hz frame
+    //    rate yields ~50 Hz, keeping the clock roughly real-time for ~free.
+    //  * PIO port A strobe (V24): on a real ABC80 the port A strobe ASTB toggles every
+    //    video line (15 600 lines/s), so with port A in mode 1 and interrupts on (what
+    //    SOFTSIO and similar V24 drivers do) the CPU gets 7 800 interrupts/s -- their
+    //    serial bit clock. We pace them off our own video line counter (31 500 lines/s):
+    //    one interrupt every 31500/7800 = 4.0385 lines, kept in 16.16 fixed point.
+    //    While port A is in that mode the 60 Hz keyboard interrupt is not raised (on the
+    //    real machine port A then interrupts only on its strobe).
+    constexpr uint32_t ASTB_STEP = (uint32_t)((31500ull << 16) / 7800);   // lines per tick, 16.16
+    uint32_t lastIntFrame = video_frame_count;
+    uint32_t nmiFrameDiv  = 0;
+    uint32_t lastLine     = video_line_count;
+    uint32_t astbAcc      = 0;
+
+    // 3 MHz throttle: after each instruction wait until a real ABC80 (Z80 at 2.9952 MHz =
+    // 11.9808 MHz / 4) would have finished it. Paced by this core's own cycle counter
+    // (DWT CYCCNT, on the core's private bus: no APB/AHB traffic, so no effect on the HSTX
+    // feed). If we fall behind by more than 1 ms (a flash write parks us for ~50 ms), the lost
+    // time is dropped instead of caught up in a burst. The boot phase above runs unthrottled.
+    m33_hw->demcr    |= M33_DEMCR_TRCENA_BITS;
+    m33_hw->dwt_ctrl |= M33_DWT_CTRL_CYCCNTENA_BITS;
+    constexpr uint32_t CYC_PER_T_Q12 = (uint32_t)(((126000000ull << 12) + 2995200 / 2) / 2995200);
+    constexpr int32_t  MAX_LAG       = 126000;          // 1 ms
+    uint32_t due = m33_hw->dwt_cyccnt, dueFrac = 0;
+    while (true) {
+        const uint32_t t = cpu.step();
+        bus.addClock(t);                                // time stamps for OUT 6 (sound)
+        dueFrac += t * CYC_PER_T_Q12;
+        due     += dueFrac >> 12;
+        dueFrac &= 0xFFF;
+        int32_t early = (int32_t)(due - m33_hw->dwt_cyccnt);
+        if (early < -MAX_LAG) { due -= early; z80_lag_drops = z80_lag_drops + 1; }
+        // (The spin count is only a safety net: never hang if the counter should stop.)
+        for (int guard = 2000; early > 0 && guard > 0; guard--)
+            early = (int32_t)(due - m33_hw->dwt_cyccnt);
+
+        const uint32_t line = video_line_count;
+        if (line != lastLine) {
+            const uint32_t dl = line - lastLine;
+            lastLine = line;
+            if (bus.pioAStrobeInts()) {
+                astbAcc += dl << 16;
+                if (astbAcc >= ASTB_STEP) {
+                    astbAcc -= ASTB_STEP;
+                    if (astbAcc >= ASTB_STEP) astbAcc = 0;   // fell behind (e.g. a flash park): don't burst
+                    cpu.raiseInt(bus.pioAVector());
+                }
+            } else {
+                astbAcc = 0;
+            }
+        }
+
+        uint32_t frame = video_frame_count;
+        if (frame != lastIntFrame) {
+            lastIntFrame = frame;
+            // One interrupt per key (press or auto-repeat), like the PIO's strobe edge.
+            if (bus.keyboardTick() && bus.pioAKeyInts())
+                cpu.raiseInt(bus.pioAVector());  // vector 0x34 from the ROM
+            if (++nmiFrameDiv >= 6) nmiFrameDiv = 0; // drop 1 in 6: ~60 Hz -> ~50 Hz
+            else cpu.raiseNMI();                     // 50 Hz mains tick -> RTC
+        }
+
+        // (Removed 2026-12-18: a "canal name" patch at PC 0x2093 that wrote spaces into a
+        // new canal descriptor. The ROM allocates it from the HEAP (0x336B), which zero-fills
+        // it; the "stale bytes" only appeared while HEAP was broken -- see memory.cpp.)
+    }
+}
+
 int main() {
     audio_out_quiet_pins();          // FW3: amp pins low at once (no boot static)
     set_sys_clock_khz(126000, true); // required for HSTX DVI DDR mode (252 Mbps)
@@ -135,82 +219,5 @@ int main() {
     // dropped). From here on, disk writes go to flash.
     disk_enable_persist();
 
-    // Core 0: tight Z80 loop
-    //
-    // ABC80 has TWO periodic interrupt sources, both paced off the video frame
-    // counter (~60 Hz, updated by Core 1 -- a cheap volatile read, no timer/APB
-    // poll in the hot loop):
-    //
-    //  * Maskable INT (keyboard): the PIO combines its port-A/B INT into the Z80
-    //    INT, acknowledged in IM2 with vector 0x34 (I=0 -> ISR via 0x0034 ->
-    //    0x031E).  Raised once per key (press or auto-repeat).  raiseInt() only
-    //    latches the line; the CPU accepts it when IFF1 (EI) is set.
-    //  * NMI (real-time clock): on the real ABC80 the NMI is the 50 Hz mains tick;
-    //    its handler (vector 0x0066 -> 0x0047) decrements the prescaler/clock
-    //    counters at 0xFDEF-0xFDF2.  The emulator never asserted it, so the clock
-    //    sat frozen at 0.  We fire it on 5 of every 6 frames so a ~60 Hz frame
-    //    rate yields ~50 Hz, keeping the clock roughly real-time for ~free.
-    //  * PIO port A strobe (V24): on a real ABC80 the port A strobe ASTB toggles every
-    //    video line (15 600 lines/s), so with port A in mode 1 and interrupts on (what
-    //    SOFTSIO and similar V24 drivers do) the CPU gets 7 800 interrupts/s -- their
-    //    serial bit clock. We pace them off our own video line counter (31 500 lines/s):
-    //    one interrupt every 31500/7800 = 4.0385 lines, kept in 16.16 fixed point.
-    //    While port A is in that mode the 60 Hz keyboard interrupt is not raised (on the
-    //    real machine port A then interrupts only on its strobe).
-    constexpr uint32_t ASTB_STEP = (uint32_t)((31500ull << 16) / 7800);   // lines per tick, 16.16
-    uint32_t lastIntFrame = video_frame_count;
-    uint32_t nmiFrameDiv  = 0;
-    uint32_t lastLine     = video_line_count;
-    uint32_t astbAcc      = 0;
-
-    // 3 MHz throttle: after each instruction wait until a real ABC80 (Z80 at 2.9952 MHz =
-    // 11.9808 MHz / 4) would have finished it. Paced by this core's own cycle counter
-    // (DWT CYCCNT, on the core's private bus: no APB/AHB traffic, so no effect on the HSTX
-    // feed). If we fall behind by more than 1 ms (a flash write parks us for ~50 ms), the lost
-    // time is dropped instead of caught up in a burst. The boot phase above runs unthrottled.
-    m33_hw->demcr    |= M33_DEMCR_TRCENA_BITS;
-    m33_hw->dwt_ctrl |= M33_DWT_CTRL_CYCCNTENA_BITS;
-    constexpr uint32_t CYC_PER_T_Q12 = (uint32_t)(((126000000ull << 12) + 2995200 / 2) / 2995200);
-    constexpr int32_t  MAX_LAG       = 126000;          // 1 ms
-    uint32_t due = m33_hw->dwt_cyccnt, dueFrac = 0;
-    while (true) {
-        dueFrac += cpu.step() * CYC_PER_T_Q12;
-        due     += dueFrac >> 12;
-        dueFrac &= 0xFFF;
-        int32_t early = (int32_t)(due - m33_hw->dwt_cyccnt);
-        if (early < -MAX_LAG) { due -= early; z80_lag_drops = z80_lag_drops + 1; }
-        // (The spin count is only a safety net: never hang if the counter should stop.)
-        for (int guard = 2000; early > 0 && guard > 0; guard--)
-            early = (int32_t)(due - m33_hw->dwt_cyccnt);
-
-        const uint32_t line = video_line_count;
-        if (line != lastLine) {
-            const uint32_t dl = line - lastLine;
-            lastLine = line;
-            if (bus.pioAStrobeInts()) {
-                astbAcc += dl << 16;
-                if (astbAcc >= ASTB_STEP) {
-                    astbAcc -= ASTB_STEP;
-                    if (astbAcc >= ASTB_STEP) astbAcc = 0;   // fell behind (e.g. a flash park): don't burst
-                    cpu.raiseInt(bus.pioAVector());
-                }
-            } else {
-                astbAcc = 0;
-            }
-        }
-
-        uint32_t frame = video_frame_count;
-        if (frame != lastIntFrame) {
-            lastIntFrame = frame;
-            // One interrupt per key (press or auto-repeat), like the PIO's strobe edge.
-            if (bus.keyboardTick() && bus.pioAKeyInts())
-                cpu.raiseInt(bus.pioAVector());  // vector 0x34 from the ROM
-            if (++nmiFrameDiv >= 6) nmiFrameDiv = 0; // drop 1 in 6: ~60 Hz -> ~50 Hz
-            else cpu.raiseNMI();                     // 50 Hz mains tick -> RTC
-        }
-
-        // (Removed 2026-12-18: a "canal name" patch at PC 0x2093 that wrote spaces into a
-        // new canal descriptor. The ROM allocates it from the HEAP (0x336B), which zero-fills
-        // it; the "stale bytes" only appeared while HEAP was broken -- see memory.cpp.)
-    }
+    z80_run();          // never returns
 }

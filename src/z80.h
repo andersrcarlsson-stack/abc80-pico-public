@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include "memory.h"
+#include "hot_code.h"
 
 class Z80Cpu {
 public:
@@ -108,7 +109,7 @@ private:
     }
     // Add/ADC: isSub=false; Sub/SBC: isSub=true; carry=0 for non-carry forms.
     // f35 = byte whose bits 3&5 go into F (usually result; for CP it's the operand).
-    void setArithFlags(uint8_t oldA, uint8_t operand, uint8_t carry,
+    void HOT_FUNC(setArithFlags)(uint8_t oldA, uint8_t operand, uint8_t carry,
                        uint16_t result, bool isSub, uint8_t f35 = 0xFF) {
         uint8_t r = static_cast<uint8_t>(result);
         if (f35 == 0xFF) f35 = r;  // default: use result
@@ -125,7 +126,7 @@ private:
             if (((oldA ^ operand) & (oldA ^ r)) & 0x80)                       F |= FLAG_PV;
         }
     }
-    void setIncFlags(uint8_t old, uint8_t r) {
+    void HOT_FUNC(setIncFlags)(uint8_t old, uint8_t r) {
         uint8_t c = F & FLAG_C;
         F = 0;
         if (r == 0)                  F |= FLAG_Z;
@@ -135,7 +136,7 @@ private:
         F |= (r & 0x28);  // undocumented bits 3 and 5
         F |= c;  // N=0, C preserved
     }
-    void setDecFlags(uint8_t old, uint8_t r) {
+    void HOT_FUNC(setDecFlags)(uint8_t old, uint8_t r) {
         uint8_t c = F & FLAG_C;
         F = FLAG_N;
         if (r == 0)                  F |= FLAG_Z;
@@ -146,14 +147,14 @@ private:
         F |= c;  // N=1, C preserved
     }
     // CB rotate/shift: C = carry out, result = new value
-    void setRotateFlags(uint8_t result, uint8_t carry) {
+    void HOT_FUNC(setRotateFlags)(uint8_t result, uint8_t carry) {
         F = carry ? FLAG_C : 0;
         if (result == 0)     F |= FLAG_Z;
         if (result & 0x80)   F |= FLAG_S;
         if (parity8(result)) F |= FLAG_PV;
         F |= (result & 0x28);  // undocumented bits 3 and 5; H=0, N=0 implicitly
     }
-    void setLogicFlags(bool hFlag) {  // AND: hFlag=true; OR/XOR: hFlag=false
+    void HOT_FUNC(setLogicFlags)(bool hFlag) {  // AND: hFlag=true; OR/XOR: hFlag=false
         F = hFlag ? FLAG_H : 0;
         if (A == 0)      F |= FLAG_Z;
         if (A & 0x80)    F |= FLAG_S;
@@ -162,7 +163,7 @@ private:
     }
 
     // 16-bit ADC/SBC HL helper — sets all flags including PV and F3/F5
-    void set16ArithFlags(uint16_t a, uint16_t b, uint8_t carry, bool isSub) {
+    void HOT_FUNC(set16ArithFlags)(uint16_t a, uint16_t b, uint8_t carry, bool isSub) {
         uint32_t result = isSub ? ((uint32_t)a - b - carry) : ((uint32_t)a + b + carry);
         uint16_t r16 = static_cast<uint16_t>(result);
         setHL(r16);

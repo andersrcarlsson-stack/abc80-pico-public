@@ -11,6 +11,12 @@ general — these may save you the same.
   code from the shared XIP cache; one cache miss in the scanline IRQ is enough to underflow the HSTX
   FIFO. That includes hidden calls: a plain `memcpy` was reached through a veneer back into flash.
   Mark the IRQ and its helpers `__not_in_flash`/`__scratch_*`, and check the disassembly.
+- **Better still: keep everything that runs all the time in RAM, on both cores.** With the emulator loop
+  in flash, a harmless change elsewhere merely shifted the code, and the two cores started pushing each
+  other's code out of the shared cache: 210 000 flash fetches per second instead of 76 000, at an idle
+  prompt. The monitor kept losing the picture, while every frame and line counter in the firmware
+  looked perfect. With the hot code in RAM: zero fetches, steady picture. The XIP hit and access
+  counters show this in seconds — look at them first.
 - **Don't touch APB peripherals during active video.** Polling the UART (or the timer) in the
   emulator's hot loop starved the HSTX DMA feed and the monitor lost lock. Read the UART once per
   frame in vertical blanking instead.

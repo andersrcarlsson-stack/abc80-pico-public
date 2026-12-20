@@ -3,7 +3,8 @@
 // on GP28 is gone: on the PCB GP28 is the volume-knob input with 100 nF to GND.)
 //
 // Cost to the cores (see docs/sound-sn76477.md):
-//  * Core 0 only latches OUT 6 into MemoryBus (one byte store).
+//  * Core 0 only queues OUT 6 in MemoryBus, stamped with the Z80 clock; sound_timeline.h
+//    applies each write at its own sample.
 //  * The model runs at 22 050 Hz; each sample is sent twice, so the amp gets a
 //    standard 44 100 Hz stream (16-bit, same value left and right; the amp's
 //    default is (L+R)/2 mono).
@@ -23,6 +24,7 @@
 //    mutes itself until they come back).
 #include "audio_out.h"
 #include "sn76477.h"
+#include "sound_timeline.h"
 #include "pico/stdlib.h"
 #include "hardware/clocks.h"
 #include "hardware/dma.h"
@@ -45,8 +47,9 @@ constexpr uint32_t VOL_ZERO    = 40;       // below this (of 4095) = fully silen
 volatile uint32_t  vol_q16;                // 0..65536, set from the knob each frame
 uint32_t           vol_raw;                // smoothed ADC value (debug: read over SWD)
 
-const MemoryBus* g_bus;
+MemoryBus* g_bus;
 Sn76477  snd;
+SoundTimeline timeline;                   // places each OUT 6 at its own sample
 // Each block is 8 KB and 8 KB-aligned, so the DMA read address WRAPS inside its own
 // block (ring). A late refill then repeats the old block instead of running past the
 // end into other RAM -- that overrun was the 1-2 s of static at boot (HW, 2026-12-01).
@@ -77,8 +80,7 @@ void __not_in_flash_func(fill)(int i) {
 }
 #else
 void __not_in_flash_func(fill)(int i) {
-    snd.setControl(g_bus->getSoundControl());
-    snd.render(tmp, BLOCK);
+    timeline.render(*g_bus, snd, tmp, BLOCK);
     const uint32_t vol = vol_q16 > 65535 ? 65535 : vol_q16;
     uint32_t* out = buf[i];
     for (uint32_t k = 0; k < BLOCK; k++) {
@@ -155,9 +157,10 @@ static void volume_init() {
     vol_q16 = 0;                                             // silent until the knob is read
 }
 
-void audio_out_init(const MemoryBus* bus) {
+void audio_out_init(MemoryBus* bus) {
     g_bus = bus;
     snd.init(MODEL_RATE);
+    timeline.init(MODEL_RATE);
     volume_init();
 #ifdef AUDIO_TEST_TONE
     for (int k = 0; k < 256; k++)

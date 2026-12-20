@@ -763,6 +763,17 @@ void video_output_set_vsync_callback(video_output_vsync_cb_t cb)
     vsync_callback = cb;
 }
 
+// RAM-resident: spins all the time, must not compete for the shared flash cache.
+static void __no_inline_not_in_flash_func(background_loop)(void)
+{
+    while (1) {
+        if (background_task) {
+            background_task();
+        }
+        tight_loop_contents();
+    }
+}
+
 void video_output_core1_run(void)
 {
     // HSTX Hardware Setup
@@ -846,12 +857,7 @@ void video_output_core1_run(void)
     bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_DMA_W_BITS | BUSCTRL_BUS_PRIORITY_DMA_R_BITS;
     dma_channel_start(DMACH_PING);
 
-    while (1) {
-        if (background_task) {
-            background_task();
-        }
-        tight_loop_contents();
-    }
+    background_loop();
 }
 
 void pico_hdmi_set_audio_sample_rate(uint32_t sample_rate)

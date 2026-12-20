@@ -35,6 +35,11 @@ frame and applied with a square-law curve so the knob feels even; fully left is 
 - The I²S starts about 3 s after power-on: started earlier, while the video was still starting up,
   the amp produced a burst of static.
 - During a floppy SAVE the sound pauses briefly (the flash write needs a quiet bus).
-- **Not yet:** music programs that make notes by switching port 6 quickly in a BASIC loop. The tempo is
-  right, but the model reads port 6 only once per 46 ms block, so fast switching is lost.
+- **Music:** ABC80 tunes are made by switching port 6 quickly in a BASIC loop, so the loop speed is the
+  pitch. Every `OUT 6` is therefore stamped with the Z80's clock and played back at exactly that moment,
+  about a tenth of a second later (`src/sound_timeline.h`). It depends on the Z80 running at the
+  original 3 MHz.
+- **The two pitches** come from the component values and the chip's data sheet: 640 Hz for "low"; "high"
+  is a guess (2.8 kHz), as is the softening that imitates the small loudspeaker in the monitor. If you
+  have a recording of a real ABC80, the constants to adjust are at the top of `src/sn76477.cpp`.
 - Bench test without the model: build with `-DAUDIO_TEST_TONE=ON` for a plain 1 kHz tone.

@@ -136,16 +136,16 @@ drive — or use an SWD probe on the board's J4 socket (see the build guide).
 - **Core 0** runs the Z80 at the original 3 MHz (2.9952 MHz, cycle-counted) and raises the ABC80's keyboard
   interrupt (one per key) and the 50 Hz NMI, both paced by the video frame.
 - **Core 1** feeds the HSTX video from a 4 bpp framebuffer, renders the screen from video RAM,
-  scans the keyboard matrix and refills the sound DMA — all paced by the video frame, with the
-  time-critical code in RAM.
+  scans the keyboard matrix and refills the sound DMA — all paced by the video frame.
+- **Everything that runs all the time is in RAM**, on both cores, so the flash chip is silent unless a
+  floppy is used. That matters for a steady picture, see [lessons learned](docs/lessons-rp2350.md).
 - Floppy writes park Core 1 in RAM with the video paused (a short blink per SAVE), because the
   RP2350 needs a quiet bus to write its flash.
 
 ## Status
 
 Built and running on the PCB: video, keyboard, sound, volume, floppy (saves survive power-off),
-RESET, V24, and the original 3 MHz speed. Still to come: music programs that switch the sound chip
-quickly.
+RESET, V24, the original 3 MHz speed, and music programs.
 
 ## The board
 

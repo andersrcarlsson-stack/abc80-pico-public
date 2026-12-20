@@ -10,9 +10,9 @@ class MemoryBus {
 public:
     MemoryBus();
     
-    // Memory access (virtual so test harnesses can subclass)
-    virtual uint8_t read(uint16_t addr);
-    virtual void write(uint16_t addr, uint8_t value);
+    // Memory access
+    uint8_t read(uint16_t addr);      // not virtual: the table would be in flash
+    void write(uint16_t addr, uint8_t value);
     
     // I/O port access
     uint8_t ioRead(uint8_t port);
@@ -41,6 +41,22 @@ public:
     // Written by Core 0, read by the synth; one byte, so no locking needed.
     uint8_t  getSoundControl() const { return soundControl; }
     uint32_t getSoundWriteCount() const { return soundWrites; }
+
+    // Every OUT 6 is also queued with the Z80 time it happened, for sound_timeline.h.
+    // Core 0 (producer) keeps the clock going; Core 1 (consumer) peeks and pops.
+    void     addClock(uint32_t t) { zClock = zClock + t; }      // T-states of each instruction
+    uint32_t soundClock() const   { return zClock; }
+    bool soundPeek(uint32_t& stamp, uint8_t& v) const {
+        if (sndTail == sndHead) return false;
+        __sync_synchronize();
+        const uint32_t e = sndQueue[sndTail % SND_QUEUE_SIZE];
+        stamp = e >> 8; v = (uint8_t)e;
+        return true;
+    }
+    void soundPop() { __sync_synchronize(); sndTail = sndTail + 1; }
+    // T-states from `ref` to a 24-bit stamp (signed, +-2.8 s).
+    static int32_t soundAge(uint32_t stamp, uint32_t ref) { return (int32_t)((stamp - ref) << 8) >> 8; }
+    bool soundTakeOverflow() { const bool o = sndOverflow; if (o) sndOverflow = false; return o; }
 
     // --- Z80 PIO (ports 0x38-0x3B): control-word model + V24 pins ---------------
     // Port A = keyboard. The ROM sets it to mode 3 (bit control) with an interrupt on
@@ -99,6 +115,11 @@ private:
     void pioControl(int port, uint8_t v);
     volatile uint8_t  soundControl;
     volatile uint32_t soundWrites;
+    static constexpr uint32_t SND_QUEUE_SIZE = 2048;            // power of two
+    uint32_t          sndQueue[SND_QUEUE_SIZE];                 // stamp (24 bits) << 8 | value
+    volatile uint32_t sndHead = 0, sndTail = 0;                 // free-running counters
+    volatile bool     sndOverflow = false;
+    volatile uint32_t zClock = 0;
     std::string printerOutput;
 
     // Keyboard: the matrix scan (Core 1) queues key codes; keyboardTick() (Core 0) puts them
